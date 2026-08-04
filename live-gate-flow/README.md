@@ -1,4 +1,4 @@
-# Workflow Progress — Live Gate Flow
+# AI Workflow Live Gate Flow
 
 Cursor / VS Code extension that visualizes **live gate progress** for workspaces using the Agent skill kit:
 
@@ -6,7 +6,7 @@ Cursor / VS Code extension that visualizes **live gate progress** for workspaces
 - `maintenance-docs-workflow`
 - `maintenance-gotchas-workflow`
 
-No manual workflow tabs. The LIVE GATE FLOW panel stays empty until a running workflow is detected from skill-kit artifacts.
+No manual workflow tabs. The LIVE GATE FLOW panel stays empty until a running workflow is detected from skill-kit artifacts. While monitoring, the editor footer shows `AI-Workflow xx/xx - xxx` (gate progress and current gate); click it to open the panel.
 
 ## Prerequisites (consumer workspace)
 
@@ -29,7 +29,7 @@ From the tool repository root:
 make build-live-gate-flow-vsix
 ```
 
-This builds the extension and packages a `.vsix` under `live-gate-flow/`. For compile only, use `make build-live-gate-flow`.
+This builds the extension and packages `live-gate-flow/live-gate-flow-<version>.vsix`. For compile only, use `make build-live-gate-flow`.
 
 In Cursor / VS Code: **Extensions → … → Install from VSIX…** and select the generated `.vsix`.
 
@@ -38,7 +38,7 @@ In Cursor / VS Code: **Extensions → … → Install from VSIX…** and select 
 1. Open the **tool repository root** (`agentic-workflow-tools`) as the workspace.
 2. `make build-live-gate-flow`
 3. Run launch config **Run Extension** (opens Extension Development Host).
-4. In the Extension Host window, open a consumer workspace that has the skill kit, then run command **Workflow Progress: Open Live Gate Flow**.
+4. In the Extension Host window, open a consumer workspace that has the skill kit, then run command **AI Workflow: Open Live Gate Flow**.
 
 ## Commands
 

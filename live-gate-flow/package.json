@@ -1,9 +1,9 @@
 {
-  "name": "workflow-progress-live-gate",
-  "displayName": "Workflow Progress — Live Gate Flow",
+  "name": "live-gate-flow",
+  "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress for workflow-orchestrator and sibling skill-kit workflows.",
   "version": "0.1.0",
-  "publisher": "skill-kit-tools",
+  "publisher": "ryuichi.tanaka",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -21,19 +21,19 @@
     "commands": [
       {
         "command": "workflowProgress.open",
-        "title": "Workflow Progress: Open Live Gate Flow"
+        "title": "AI Workflow: Open Live Gate Flow"
       },
       {
         "command": "workflowProgress.refresh",
-        "title": "Workflow Progress: Refresh"
+        "title": "AI Workflow: Refresh"
       },
       {
         "command": "workflowProgress.reset",
-        "title": "Workflow Progress: Reset Detection"
+        "title": "AI Workflow: Reset Detection"
       }
     ],
     "configuration": {
-      "title": "Workflow Progress",
+      "title": "AI Workflow Live Gate Flow",
       "properties": {
         "workflowProgress.reportsGlob": {
           "type": "string",

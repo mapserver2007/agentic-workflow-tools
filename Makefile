@@ -13,4 +13,4 @@ build-live-gate-flow:
 
 build-live-gate-flow-vsix: build-live-gate-flow
 	cd $(LIVE_GATE_FLOW_DIR) && npx @vscode/vsce package --no-dependencies
-	@echo "VSIX ready under $(LIVE_GATE_FLOW_DIR)/ — Install from VSIX in Cursor / VS Code."
+	@echo "VSIX ready: $(LIVE_GATE_FLOW_DIR)/live-gate-flow-<version>.vsix — Install from VSIX in Cursor / VS Code."

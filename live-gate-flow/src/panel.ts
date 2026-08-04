@@ -51,7 +51,7 @@ export class LiveGatePanel {
 
     const panel = vscode.window.createWebviewPanel(
       LiveGatePanel.viewType,
-      'Live Gate Flow',
+      'AI Workflow Live Gate Flow',
       column,
       {
         enableScripts: true,
@@ -84,7 +84,7 @@ export class LiveGatePanel {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';" />
   <link rel="stylesheet" href="${cssUri}" />
-  <title>Live Gate Flow</title>
+  <title>AI Workflow Live Gate Flow</title>
 </head>
 <body>
   <div class="page">
