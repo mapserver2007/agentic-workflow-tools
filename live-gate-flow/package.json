@@ -3,7 +3,8 @@
   "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress for workflow-orchestrator and sibling skill-kit workflows.",
   "version": "0.1.0",
-  "publisher": "ryuichi.tanaka",
+  "publisher": "ryuichi-tanaka",
+  "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
