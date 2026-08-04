@@ -1,0 +1,4 @@
+{
+  "typescript.tsdk": "live-gate-flow/node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true
+}

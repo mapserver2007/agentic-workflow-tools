@@ -4,14 +4,17 @@
   "description": "Visualize live gate progress for workflow-orchestrator and sibling skill-kit workflows.",
   "version": "0.1.0",
   "publisher": "skill-kit-tools",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mapserver2007/agentic-workflow-tools.git",
+    "directory": "live-gate-flow"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "Other"
-  ],
-  "activationEvents": [
-    "onStartupFinished"
   ],
   "main": "./out/extension.js",
   "contributes": {

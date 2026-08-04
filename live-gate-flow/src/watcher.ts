@@ -5,7 +5,7 @@ import type { GateStateStore } from './state';
 /** Debounced FileSystemWatcher over skill-kit paths. */
 export class SkillKitWatcher implements vscode.Disposable {
   private disposables: vscode.Disposable[] = [];
-  private timer: NodeJS.Timeout | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly debounceMs = 250;
 
   constructor(private readonly store: GateStateStore) {}
