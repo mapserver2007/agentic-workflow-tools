@@ -14,10 +14,10 @@ Cursor / VS Code 向けのエージェントワークフロー支援ツールを
 
 ```bash
 make help
-make install-live-gate-flow
+make build-live-gate-flow-vsix
 ```
 
-`build-live-gate-flow` は依存インストールとコンパイルのみ、`install-live-gate-flow` はビルドに加えて VSIX パッケージ化まで行います。生成された `.vsix` を Cursor / VS Code の **Install from VSIX…** で入れてください。
+`build-live-gate-flow` は依存インストールとコンパイルのみ、`build-live-gate-flow-vsix` はビルドに加えて VSIX パッケージ化まで行います。生成された `.vsix` を Cursor / VS Code の **Install from VSIX…** で入れてください。
 
 詳細は各パッケージの README を参照してください。
 

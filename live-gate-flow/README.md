@@ -26,7 +26,7 @@ Detection priority: **mdocs → orchestrator → gotchas → empty**.
 From the tool repository root:
 
 ```bash
-make install-live-gate-flow
+make build-live-gate-flow-vsix
 ```
 
 This builds the extension and packages a `.vsix` under `live-gate-flow/`. For compile only, use `make build-live-gate-flow`.
