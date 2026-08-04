@@ -29,14 +29,14 @@ From the tool repository root:
 make install-live-gate-flow
 ```
 
-This runs `npm install`, `npm run compile`, and packages a `.vsix` under `live-gate-flow/`.
+This builds the extension and packages a `.vsix` under `live-gate-flow/`. For compile only, use `make build-live-gate-flow`.
 
 In Cursor / VS Code: **Extensions → … → Install from VSIX…** and select the generated `.vsix`.
 
 ## Develop (F5)
 
 1. Open the **tool repository root** (`agentic-workflow-tools`) as the workspace.
-2. `make install-live-gate-flow` (or `cd live-gate-flow && npm install && npm run compile` if you only need a build).
+2. `make build-live-gate-flow`
 3. Run launch config **Run Extension** (opens Extension Development Host).
 4. In the Extension Host window, open a consumer workspace that has the skill kit, then run command **Workflow Progress: Open Live Gate Flow**.
 
