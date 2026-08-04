@@ -1,0 +1,69 @@
+{
+  "name": "workflow-progress-live-gate",
+  "displayName": "Workflow Progress — Live Gate Flow",
+  "description": "Visualize live gate progress for workflow-orchestrator and sibling skill-kit workflows.",
+  "version": "0.1.0",
+  "publisher": "skill-kit-tools",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "workflowProgress.open",
+        "title": "Workflow Progress: Open Live Gate Flow"
+      },
+      {
+        "command": "workflowProgress.refresh",
+        "title": "Workflow Progress: Refresh"
+      },
+      {
+        "command": "workflowProgress.reset",
+        "title": "Workflow Progress: Reset Detection"
+      }
+    ],
+    "configuration": {
+      "title": "Workflow Progress",
+      "properties": {
+        "workflowProgress.reportsGlob": {
+          "type": "string",
+          "default": "docs/agent-tasks/reports/*.md",
+          "description": "Glob for in-progress orchestrator campaign reports (archives excluded by detector)."
+        },
+        "workflowProgress.artifactsGlob": {
+          "type": "string",
+          "default": ".cursor/.artifacts/*--step*.md",
+          "description": "Glob for step envelope artifacts."
+        },
+        "workflowProgress.maintenanceDocsGlob": {
+          "type": "string",
+          "default": "docs/agent-tasks/maintenance-docs/*.md",
+          "description": "Glob for maintenance-docs queue files."
+        },
+        "workflowProgress.gotchasPath": {
+          "type": "string",
+          "default": "docs/GOTCHAS.md",
+          "description": "Path to GOTCHAS.md relative to workspace root."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  }
+}
