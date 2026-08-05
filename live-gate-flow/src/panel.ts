@@ -22,10 +22,13 @@ export class LiveGatePanel {
     this.panel.webview.onDidReceiveMessage(
       async (msg: WebviewToHostMessage) => {
         if (msg.type === 'ready') {
-          const payload = this.store.get() ?? (await this.store.refresh());
+          const payload = this.store.get() ?? (await this.store.hydrate());
           this.post({ type: 'init', payload });
         } else if (msg.type === 'refresh') {
           const payload = await this.store.refresh();
+          this.post({ type: 'state', payload });
+        } else if (msg.type === 'selectSession') {
+          const payload = await this.store.setSelectedSession(msg.sessionId);
           this.post({ type: 'state', payload });
         }
       },
@@ -43,7 +46,7 @@ export class LiveGatePanel {
 
     if (LiveGatePanel.current) {
       LiveGatePanel.current.panel.reveal(column);
-      void store.refresh().then((payload) => {
+      void store.hydrate().then((payload) => {
         LiveGatePanel.current?.post({ type: 'state', payload });
       });
       return LiveGatePanel.current;
@@ -90,10 +93,14 @@ export class LiveGatePanel {
   <div class="page">
     <div class="eyebrow">AI workflow · live gate visualization</div>
     <h1>Workflow progress — live gate flow</h1>
-    <p class="subtitle">
-      skill-kit 成果物（reports / artifacts / maintenance-docs / GOTCHAS）から実行中ワークフローを自動判定し、
-      検出時のみ <strong>LIVE GATE FLOW</strong> に工程ブロックを表示します（未検出時は空）。
-    </p>
+
+    <div class="session-row">
+      <label class="session-label" for="session-select">Session</label>
+      <select class="session-select" id="session-select" aria-label="セッションを選択">
+        <option value="">— セッションを選択 —</option>
+      </select>
+      <span class="badge" id="b-restored" hidden>restored from log</span>
+    </div>
 
     <div class="top-row">
       <span class="badge"><strong id="b-campaign">—</strong></span>
@@ -105,9 +112,9 @@ export class LiveGatePanel {
 
     <div class="stats">
       <div class="stat-card">
-        <div class="stat-label">Gates passed</div>
+        <div class="stat-label">Executed (DONE)</div>
         <div class="stat-value"><span id="stat-done">0</span><span style="font-size:0.85rem;color:var(--muted)"> / <span id="stat-total">0</span></span></div>
-        <div class="stat-sub">チェックポイント通過</div>
+        <div class="stat-sub">INFER（推定のみ）: <span id="stat-infer">0</span></div>
       </div>
       <div class="stat-card">
         <div class="stat-label">Active phase</div>
@@ -133,22 +140,48 @@ export class LiveGatePanel {
 
     <section class="panel chain-panel">
       <h2>LIVE GATE FLOW</h2>
-      <p class="hint">各工程の確認ポイントが順に点灯 · 矢印が進行を追跡</p>
+      <p class="hint">Attack-chain 風の経路表示 · 実線=DONE実行済 / 点線=INFER推定 / 橙点線=現在位置</p>
+      <div class="flow-legend" aria-hidden="true">
+        <span class="legend-item"><i class="legend-line legend-done"></i>DONE 経路</span>
+        <span class="legend-item"><i class="legend-line legend-infer"></i>INFER 経路</span>
+        <span class="legend-item"><i class="legend-line legend-active"></i>現在フロント</span>
+        <span class="legend-item"><i class="legend-line legend-base"></i>未到達</span>
+      </div>
       <div class="chain-wrap" id="chain-wrap">
+        <div class="chain" id="chain"></div>
         <svg class="flow-svg" id="flow-svg" aria-hidden="true">
           <defs>
-            <linearGradient id="arrowGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.3"/>
+            <linearGradient id="gradActive" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.35"/>
               <stop offset="100%" stop-color="#fbbf24"/>
             </linearGradient>
+            <marker id="arrowDone" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L6,3 L0,6 Z" fill="#4ade80"/>
+            </marker>
+            <marker id="arrowInfer" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L6,3 L0,6 Z" fill="#fcd34d"/>
+            </marker>
+            <marker id="arrowActive" markerWidth="7" markerHeight="7" refX="6.3" refY="3.5" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L7,3.5 L0,7 Z" fill="#fbbf24"/>
+            </marker>
+            <marker id="arrowDoneLg" markerWidth="8" markerHeight="8" refX="7.2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L8,4 L0,8 Z" fill="#4ade80"/>
+            </marker>
+            <marker id="arrowInferLg" markerWidth="8" markerHeight="8" refX="7.2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L8,4 L0,8 Z" fill="#fcd34d"/>
+            </marker>
+            <marker id="arrowActiveLg" markerWidth="9" markerHeight="9" refX="8.1" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M0,0 L9,4.5 L0,9 Z" fill="#fbbf24"/>
+            </marker>
           </defs>
-          <path class="flow-path-base" id="flow-path-base" d=""/>
-          <path class="flow-path-active" id="flow-path-active" d=""/>
-          <polygon class="flow-head" id="flow-head" points="" style="opacity:0"/>
+          <g id="flow-edges-base" class="flow-edges-base"></g>
+          <g id="flow-edges-infer" class="flow-edges-infer"></g>
+          <g id="flow-edges-done" class="flow-edges-done"></g>
+          <g id="flow-edges-active" class="flow-edges-active"></g>
+          <circle id="flow-frontier-dot" class="flow-frontier-dot" r="5" cx="0" cy="0" style="opacity:0"/>
         </svg>
-        <div class="chain" id="chain"></div>
         <div class="chain-empty" id="chain-empty">
-          ワークフロー未検出 — reports / artifacts / maintenance-docs / GOTCHAS を監視しています
+          ワークフロー未検出 — セッションを選択し、flow log / reports・artifacts の更新を待機しています
         </div>
       </div>
     </section>

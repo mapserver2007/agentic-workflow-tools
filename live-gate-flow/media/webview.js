@@ -12,6 +12,8 @@
   let catalogs = {};
   let activeWfId = null;
   let gateOrder = [];
+  let selectedSessionId = null;
+  let sessionSelectBusy = false;
   const nodeEls = {};
   const connEls = {};
   const vertConnEls = {};
@@ -64,6 +66,16 @@
     }).join('')}</div>`;
   }
 
+  const EXEC_LABEL = {
+    done: 'DONE',
+    skip: 'SKIP',
+    infer: 'INFER',
+    active: 'ACTIVE',
+    wait: 'WAIT',
+    fail: 'FAIL',
+    pending: 'PENDING',
+  };
+
   function esc(s) {
     return String(s ?? '')
       .replace(/&/g, '&amp;')
@@ -78,7 +90,13 @@
     Object.keys(vertConnEls).forEach((k) => delete vertConnEls[k]);
     document.getElementById('chain').innerHTML = '';
     document.getElementById('chain-wrap').classList.remove('has-flow');
-    updateFlowArrow(null, null);
+    lastFlowContext = null;
+    clearSvgGroup('flow-edges-base');
+    clearSvgGroup('flow-edges-done');
+    clearSvgGroup('flow-edges-infer');
+    clearSvgGroup('flow-edges-active');
+    const dot = document.getElementById('flow-frontier-dot');
+    if (dot) dot.style.opacity = '0';
   }
 
   function buildChain() {
@@ -114,7 +132,7 @@
         el.id = 'node-' + g.id;
         el.dataset.gateId = g.id;
         const models = resolveGateModels(g);
-        el.innerHTML = `<div class="node-title">${esc(g.name)}</div><div class="node-type">${esc(g.type)}</div>${renderNodeModels(models)}`;
+        el.innerHTML = `<div class="node-head"><div class="node-title">${esc(g.name)}</div><span class="exec-badge exec-pending" id="exec-${g.id}">PENDING</span></div><div class="node-type">${esc(g.type)}</div>${renderNodeModels(models)}`;
         nodesWrap.appendChild(el);
         nodeEls[g.id] = el;
       });
@@ -144,6 +162,115 @@
     return idx > 0 ? gateOrder[idx - 1].id : null;
   }
 
+  let lastFlowContext = null;
+
+  function isGateReached(gateId, states, execution) {
+    const st = states?.[gateId];
+    const ex = execution?.[gateId];
+    if (st === 'done' || st === 'active' || st === 'wait' || st === 'fail') return true;
+    if (ex === 'done' || ex === 'infer' || ex === 'active' || ex === 'wait' || ex === 'fail') return true;
+    return false;
+  }
+
+  function findCurrentGateId(states, execution, meta) {
+    for (const g of gateOrder) {
+      const st = states?.[g.id];
+      if (st === 'active' || st === 'wait' || st === 'fail') return g.id;
+    }
+    if (meta?.gate && nodeEls[meta.gate]) return meta.gate;
+    let last = null;
+    for (const g of gateOrder) {
+      if (isGateReached(g.id, states, execution)) last = g.id;
+    }
+    return last;
+  }
+
+  function wrapRect() {
+    const wrap = document.getElementById('chain-wrap');
+    return { wrap, wr: wrap.getBoundingClientRect() };
+  }
+
+  /** Gap between node box edge and SVG path endpoint (px). */
+  const EDGE_INSET = 8;
+  /** Min vertical stroke length so marker-end direction stays downward. */
+  const MIN_VERTICAL_PX = 12;
+  /** Extra endpoint offset for cross-phase marker-end (horizontal entry). */
+  const CROSS_MARKER_CLEARANCE = 8;
+
+  function nodePoint(gateId, point, opts = {}) {
+    const el = nodeEls[gateId];
+    if (!el) return null;
+    const { wr } = wrapRect();
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2 - wr.left;
+    const cy = r.top + r.height / 2 - wr.top;
+    const markerExtra = opts.withMarkerEnd ? (opts.crossPhase ? CROSS_MARKER_CLEARANCE : 0) : 0;
+    const inset = EDGE_INSET + markerExtra;
+    switch (point) {
+      case 'bottom': return { x: cx, y: r.bottom - wr.top + EDGE_INSET };
+      case 'top': return { x: cx, y: r.top - wr.top - EDGE_INSET };
+      case 'right': return { x: r.right - wr.left + EDGE_INSET, y: cy };
+      case 'left': return { x: r.left - wr.left - inset, y: cy };
+      default: return { x: cx, y: cy };
+    }
+  }
+
+  function segmentSpec(fromId, toId) {
+    const fm = gateMeta(fromId);
+    const tm = gateMeta(toId);
+    if (!fm || !tm) return null;
+    const crossPhase = fm.phaseId !== tm.phaseId;
+    if (!crossPhase) {
+      const a = nodePoint(fromId, 'bottom');
+      const topRef = nodePoint(toId, 'top');
+      if (!a || !topRef) return null;
+      const x = (a.x + topRef.x) / 2;
+      // Keep end below start (downward flow). Large marker clearance on `top` inverted short gaps.
+      const endY = Math.max(a.y + MIN_VERTICAL_PX, topRef.y - 2);
+      return { d: `M ${x} ${a.y} L ${x} ${endY}`, crossPhase: false };
+    }
+    const a = nodePoint(fromId, 'right');
+    const b = nodePoint(toId, 'left', { withMarkerEnd: true, crossPhase: true });
+    if (!a || !b) return null;
+    const midX = a.x + Math.max(16, (b.x - a.x) * 0.5);
+    const endX = Math.max(midX + MIN_VERTICAL_PX, b.x);
+    return {
+      d: `M ${a.x} ${a.y} L ${midX} ${a.y} L ${midX} ${b.y} L ${endX} ${b.y}`,
+      crossPhase: true,
+    };
+  }
+
+  function segmentPath(fromId, toId) {
+    return segmentSpec(fromId, toId)?.d ?? '';
+  }
+
+  function edgeMarkerId(edgeKind, crossPhase) {
+    if (crossPhase) {
+      if (edgeKind === 'active') return 'arrowActiveLg';
+      if (edgeKind === 'done') return 'arrowDoneLg';
+      return 'arrowInferLg';
+    }
+    if (edgeKind === 'active') return 'arrowActive';
+    if (edgeKind === 'done') return 'arrowDone';
+    return 'arrowInfer';
+  }
+
+  function clearSvgGroup(id) {
+    const g = document.getElementById(id);
+    if (g) g.innerHTML = '';
+  }
+
+  function appendPath(groupId, d, className, markerId) {
+    if (!d) return;
+    const g = document.getElementById(groupId);
+    if (!g) return;
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('class', className);
+    if (markerId) p.setAttribute('marker-end', `url(#${markerId})`);
+    g.appendChild(p);
+  }
+
   function syncFlowSvgSize(wrap, svg) {
     const w = Math.max(1, wrap.clientWidth);
     const h = Math.max(1, wrap.clientHeight);
@@ -152,58 +279,72 @@
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
   }
 
-  function updateFlowArrow(fromId, toId) {
+  function updateFlowGraph(states, execution, meta) {
+    lastFlowContext = { states, execution, meta };
     const wrap = document.getElementById('chain-wrap');
     const svg = document.getElementById('flow-svg');
-    const base = document.getElementById('flow-path-base');
-    const active = document.getElementById('flow-path-active');
-    const head = document.getElementById('flow-head');
-    if (!toId || !nodeEls[toId]) {
-      base.setAttribute('d', '');
-      active.setAttribute('d', '');
-      head.style.opacity = '0';
-      return;
-    }
+    if (!wrap || !svg || !gateOrder.length) return;
+
     syncFlowSvgSize(wrap, svg);
-    const toEl = nodeEls[toId];
-    const wr = wrap.getBoundingClientRect();
-    const tr = toEl.getBoundingClientRect();
-    let x1, y1, x2, y2;
-    if (fromId && nodeEls[fromId]) {
-      const fromEl = nodeEls[fromId];
-      const fr = fromEl.getBoundingClientRect();
-      const fromMeta = gateMeta(fromId);
-      const toMeta = gateMeta(toId);
-      const samePhase = fromMeta && toMeta && fromMeta.phaseId === toMeta.phaseId;
-      if (samePhase) {
-        x1 = fr.left + fr.width / 2 - wr.left;
-        y1 = fr.bottom - wr.top;
-        x2 = tr.left + tr.width / 2 - wr.left;
-        y2 = tr.top - wr.top;
-      } else {
-        x1 = fr.right - wr.left;
-        y1 = fr.top + fr.height / 2 - wr.top;
-        x2 = tr.left - wr.left;
-        y2 = tr.top + tr.height / 2 - wr.top;
+    clearSvgGroup('flow-edges-base');
+    clearSvgGroup('flow-edges-done');
+    clearSvgGroup('flow-edges-infer');
+    clearSvgGroup('flow-edges-active');
+
+    Object.values(vertConnEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
+    Object.values(connEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
+
+    const currentId = findCurrentGateId(states, execution, meta);
+
+    for (let i = 0; i < gateOrder.length - 1; i += 1) {
+      const fromId = gateOrder[i].id;
+      const toId = gateOrder[i + 1].id;
+      const spec = segmentSpec(fromId, toId);
+      if (!spec) continue;
+      const { d, crossPhase } = spec;
+      appendPath('flow-edges-base', d, 'flow-edge flow-edge-base');
+
+      if (!isGateReached(fromId, states, execution)) continue;
+
+      const fromEx = execution?.[fromId] || (states?.[fromId] === 'done' ? 'infer' : '');
+      const isActiveSeg = toId === currentId;
+      const edgeKind = isActiveSeg ? 'active' : (fromEx === 'done' ? 'done' : 'infer');
+      const markerId = edgeMarkerId(edgeKind, crossPhase);
+
+      if (vertConnEls[toId] && !crossPhase) {
+        vertConnEls[toId].classList.add(edgeKind === 'active' ? 'lit-active' : edgeKind === 'done' ? 'lit' : 'lit-infer');
       }
-    } else {
-      x1 = tr.left - wr.left - 20;
-      y1 = tr.top + tr.height / 2 - wr.top;
-      x2 = tr.left - wr.left;
-      y2 = y1;
+
+      if (edgeKind === 'active') {
+        appendPath('flow-edges-active', d, 'flow-edge flow-edge-active', markerId);
+      } else if (edgeKind === 'done') {
+        appendPath('flow-edges-done', d, 'flow-edge flow-edge-done', markerId);
+      } else {
+        appendPath('flow-edges-infer', d, 'flow-edge flow-edge-infer', markerId);
+      }
     }
-    const d = `M ${x1} ${y1} L ${x2} ${y2}`;
-    base.setAttribute('d', d);
-    active.setAttribute('d', d);
-    const angle = Math.atan2(y2 - y1, x2 - x1);
-    const size = 7;
-    const hx = x2;
-    const hy = y2;
-    const p1 = `${hx},${hy}`;
-    const p2 = `${hx - size * Math.cos(angle - Math.PI / 6)},${hy - size * Math.sin(angle - Math.PI / 6)}`;
-    const p3 = `${hx - size * Math.cos(angle + Math.PI / 6)},${hy - size * Math.sin(angle + Math.PI / 6)}`;
-    head.setAttribute('points', `${p1} ${p2} ${p3}`);
-    head.style.opacity = '1';
+
+    const dot = document.getElementById('flow-frontier-dot');
+    if (dot && currentId) {
+      const c = nodePoint(currentId, 'center');
+      if (c) {
+        dot.setAttribute('cx', String(c.x));
+        dot.setAttribute('cy', String(c.y));
+        dot.style.opacity = '1';
+        const curSt = states?.[currentId];
+        dot.classList.toggle('wait', curSt === 'wait');
+        dot.classList.toggle('fail', curSt === 'fail');
+      } else {
+        dot.style.opacity = '0';
+      }
+    } else if (dot) {
+      dot.style.opacity = '0';
+    }
+  }
+
+  function refreshFlowGraph() {
+    if (!lastFlowContext) return;
+    updateFlowGraph(lastFlowContext.states, lastFlowContext.execution, lastFlowContext.meta);
   }
 
   function applyGateVisual(gateId, st, prevDone) {
@@ -220,12 +361,14 @@
       /* phase connector keyed by phase id of completed phase */
     }
     const prev = prevDone || getPrevGateId(gateId);
-    if (prev && vertConnEls[gateId]) vertConnEls[gateId].classList.add('lit');
+    if (prev && vertConnEls[gateId]) {
+      /* connector styling driven by updateFlowGraph */
+    }
     if (prev) {
       const prevMeta = gateMeta(prev);
       const curMeta = gateMeta(gateId);
       if (prevMeta && curMeta && prevMeta.phaseId !== curMeta.phaseId && connEls[prevMeta.phaseId]) {
-        connEls[prevMeta.phaseId].classList.add('lit');
+        /* phase connector styling driven by updateFlowGraph */
       }
     }
     if (st === 'done' && m) {
@@ -244,24 +387,40 @@
     if ((st === 'active' || st === 'wait' || st === 'fail') && m) {
       const hdr = document.getElementById('hdr-' + m.phaseId);
       if (hdr) { hdr.classList.add('active'); hdr.classList.remove('done'); }
-      requestAnimationFrame(() => updateFlowArrow(prev, gateId));
     }
   }
 
   function resetChain() {
     Object.values(nodeEls).forEach((el) => { el.className = 'node'; });
-    Object.values(connEls).forEach((el) => el.classList.remove('lit'));
-    Object.values(vertConnEls).forEach((el) => el.classList.remove('lit'));
+    Object.values(connEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
+    Object.values(vertConnEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
     document.querySelectorAll('.chain-phase-hdr').forEach((h) => h.classList.remove('active', 'done'));
-    updateFlowArrow(null, null);
+    lastFlowContext = null;
   }
 
-  function globalSummary(states) {
-    const gates = getCatalog().flatMap((s) => s.gates).filter((g) => !getSkip().has(g.id));
-    return {
-      done: gates.filter((g) => states[g.id] === 'done').length,
-      total: gates.length,
-    };
+  function applyExecutionBadges(execution) {
+    const skip = getSkip();
+    gateOrder.forEach((g) => {
+      const slot = document.getElementById('exec-' + g.id);
+      if (!slot) return;
+      const st = skip.has(g.id) ? 'skip' : (execution?.[g.id] || 'pending');
+      slot.className = 'exec-badge exec-' + st;
+      slot.textContent = EXEC_LABEL[st] || String(st).toUpperCase();
+    });
+  }
+
+  function executionSummary(execution) {
+    const visible = gateOrder;
+    let done = 0;
+    let skip = 0;
+    let infer = 0;
+    visible.forEach((g) => {
+      const st = execution?.[g.id] || 'pending';
+      if (st === 'done') done += 1;
+      else if (st === 'skip') skip += 1;
+      else if (st === 'infer') infer += 1;
+    });
+    return { done, skip, infer, total: visible.length };
   }
 
   function setStatusBanner(waitForUser, body) {
@@ -279,6 +438,8 @@
       const [h, m, s] = ts.split(':').map(Number);
       return h * 3600 + m * 60 + s;
     }
+    const iso = Date.parse(ts || '');
+    if (!Number.isNaN(iso)) return iso;
     const m = /^T\+(\d+):(\d+)$/.exec(ts || '');
     if (!m) return 0;
     return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
@@ -306,7 +467,7 @@
       sortStreamDesc(events || []).map(renderStreamRow).join('');
   }
 
-  function renderFromStates(states, streamEvents, meta) {
+  function renderFromStates(states, streamEvents, meta, execution) {
     resetChain();
     let prevDone = null;
     gateOrder.forEach((g) => {
@@ -319,10 +480,13 @@
       if (st === 'active' || st === 'wait' || st === 'fail') applyGateVisual(g.id, st, prevDone);
     });
 
-    const g = globalSummary(states);
-    document.getElementById('stat-done').textContent = String(g.done);
-    document.getElementById('stat-total').textContent = String(g.total);
-    document.getElementById('b-gates').textContent = `${g.done}/${g.total}`;
+    applyExecutionBadges(execution || {});
+
+    const ex = executionSummary(execution || {});
+    document.getElementById('stat-done').textContent = String(ex.done);
+    document.getElementById('stat-infer').textContent = String(ex.infer);
+    document.getElementById('stat-total').textContent = String(ex.total);
+    document.getElementById('b-gates').textContent = `DONE ${ex.done} / INFER ${ex.infer} / ${ex.total}`;
     document.getElementById('b-campaign').textContent = meta.campaign || '—';
     document.getElementById('b-report').textContent = meta.report || '—';
     document.getElementById('stat-phase').textContent = meta.phase || '—';
@@ -336,9 +500,52 @@
       meta.waitForUser ? meta.nextAction : meta.aiProcessing,
     );
     resetStream(streamEvents);
+    requestAnimationFrame(() => updateFlowGraph(states, execution || {}, meta));
   }
 
-  function applyEmpty() {
+  function renderSessionSelect(sessions, selectedId) {
+    const sel = document.getElementById('session-select');
+    if (!sel) return;
+
+    sessionSelectBusy = true;
+    sel.innerHTML = '';
+
+    if (!sessions?.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '— セッション未検出 —';
+      sel.appendChild(opt);
+      sel.disabled = true;
+      selectedSessionId = null;
+      sessionSelectBusy = false;
+      return;
+    }
+
+    sel.disabled = false;
+
+    // Placeholder: host selectedSessionId === null means initial/empty state.
+    // Do NOT auto-pick sessions[0] — that re-creates the old "always progressing" UX.
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '— セッションを選択 —';
+    sel.appendChild(placeholder);
+
+    for (const s of sessions) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = s.label;
+      sel.appendChild(opt);
+    }
+
+    const next = selectedId && sessions.some((s) => s.id === selectedId)
+      ? selectedId
+      : '';
+    sel.value = next;
+    selectedSessionId = next || null;
+    sessionSelectBusy = false;
+  }
+
+  function applyEmpty(meta) {
     activeWfId = null;
     gateOrder = [];
     clearChainUI();
@@ -347,6 +554,7 @@
     document.getElementById('b-report').textContent = '—';
     document.getElementById('b-gates').textContent = '—';
     document.getElementById('stat-done').textContent = '0';
+    document.getElementById('stat-infer').textContent = '0';
     document.getElementById('stat-total').textContent = '0';
     document.getElementById('stat-phase').textContent = '—';
     document.getElementById('stat-phase-sub').textContent = '—';
@@ -354,14 +562,22 @@
     document.getElementById('stat-skill').textContent = '—';
     document.getElementById('stat-model-role').textContent = '—';
     document.getElementById('stat-model-name').textContent = '—';
-    setStatusBanner(false, 'ワークフローを検出待ち…');
+    const body = meta?.aiProcessing || 'ワークフローを検出待ち…';
+    setStatusBanner(false, body);
     resetStream([]);
   }
 
   function applyPayload(payload) {
     if (payload.catalogs) catalogs = payload.catalogs;
+    renderSessionSelect(payload.sessions || [], payload.selectedSessionId ?? null);
+
+    const restoredBadge = document.getElementById('b-restored');
+    if (restoredBadge) {
+      restoredBadge.hidden = !payload.restoredFromLog;
+    }
+
     if (!payload.workflowId) {
-      applyEmpty();
+      applyEmpty(payload.meta || {});
       return;
     }
     if (payload.workflowId !== activeWfId) {
@@ -373,7 +589,7 @@
       buildChain();
     }
     document.getElementById('b-workflow').textContent = wf()?.label || payload.workflowId;
-    renderFromStates(payload.gateStates || {}, payload.stream || [], payload.meta || {});
+    renderFromStates(payload.gateStates || {}, payload.stream || [], payload.meta || {}, payload.gateExecution || {});
   }
 
   window.addEventListener('message', (event) => {
@@ -388,18 +604,21 @@
     vscode.postMessage({ type: 'refresh' });
   });
 
+  document.getElementById('session-select')?.addEventListener('change', (e) => {
+    if (sessionSelectBusy) return;
+    const sessionId = e.target.value || null;
+    if (sessionId === selectedSessionId) return;
+    selectedSessionId = sessionId;
+    vscode.postMessage({ type: 'selectSession', sessionId });
+  });
+
   const chainWrap = document.getElementById('chain-wrap');
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(() => {
-      const cur = document.querySelector('.node.current');
-      if (!cur) return;
-      const id = cur.dataset.gateId;
-      const idx = gateOrder.findIndex((g) => g.id === id);
-      const prev = idx > 0 ? gateOrder[idx - 1].id : null;
-      updateFlowArrow(prev, id);
+      refreshFlowGraph();
     }).observe(chainWrap);
   }
 
-  applyEmpty();
+  applyEmpty({});
   vscode.postMessage({ type: 'ready' });
 })();

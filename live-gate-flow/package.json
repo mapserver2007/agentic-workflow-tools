@@ -1,8 +1,8 @@
 {
   "name": "live-gate-flow",
   "displayName": "AI Workflow Live Gate Flow",
-  "description": "Visualize live gate progress for workflow-orchestrator and sibling skill-kit workflows.",
-  "version": "0.1.0",
+  "description": "Visualize live gate progress from per-session flow logs (orchestrator write path via file watcher).",
+  "version": "0.3.7",
   "publisher": "ryuichi-tanaka",
   "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
@@ -17,6 +17,9 @@
   "categories": [
     "Other"
   ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -26,11 +29,15 @@
       },
       {
         "command": "workflowProgress.refresh",
-        "title": "AI Workflow: Refresh"
+        "title": "AI Workflow: Reload Flow Log"
       },
       {
         "command": "workflowProgress.reset",
-        "title": "AI Workflow: Reset Detection"
+        "title": "AI Workflow: Clear Session Selection"
+      },
+      {
+        "command": "workflowProgress.openFlowLogFolder",
+        "title": "AI Workflow: Open Flow Log Folder"
       }
     ],
     "configuration": {
@@ -43,18 +50,18 @@
         },
         "workflowProgress.artifactsGlob": {
           "type": "string",
-          "default": ".cursor/.artifacts/*--step*.md",
-          "description": "Glob for step envelope artifacts."
+          "default": ".cursor/.artifacts/*--*.md",
+          "description": "Glob for campaign artifacts (step envelopes and normalize/depth-triage evidence)."
         },
-        "workflowProgress.maintenanceDocsGlob": {
+        "workflowProgress.sessionDir": {
           "type": "string",
-          "default": "docs/agent-tasks/maintenance-docs/*.md",
-          "description": "Glob for maintenance-docs queue files."
+          "default": ".cursor/.session",
+          "description": "Directory for session state JSON files."
         },
-        "workflowProgress.gotchasPath": {
+        "workflowProgress.trackingDir": {
           "type": "string",
-          "default": "docs/GOTCHAS.md",
-          "description": "Path to GOTCHAS.md relative to workspace root."
+          "default": ".cursor/.tracking",
+          "description": "Directory for tracker-{session_id}.md files."
         }
       }
     }

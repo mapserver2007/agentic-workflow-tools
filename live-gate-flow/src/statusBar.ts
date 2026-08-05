@@ -1,20 +1,14 @@
 import * as vscode from 'vscode';
-import type { ExtensionStatePayload, GateStatus } from './types';
+import type { ExtensionStatePayload } from './types';
+import { countExecutionSummary } from './gateExecution';
 import type { GateStateStore } from './state';
-
-function countGates(states: Record<string, GateStatus>): { done: number; total: number } {
-  const values = Object.values(states);
-  const total = values.filter((s) => s !== 'skipped').length;
-  const done = values.filter((s) => s === 'done').length;
-  return { done, total };
-}
 
 function formatView(payload: ExtensionStatePayload): {
   text: string;
   tooltip: string;
   backgroundColor?: vscode.ThemeColor;
 } {
-  const { workflowId, meta, gateStates } = payload;
+  const { workflowId, meta, gateStates, gateExecution, catalogs } = payload;
 
   if (!workflowId) {
     return {
@@ -23,22 +17,26 @@ function formatView(payload: ExtensionStatePayload): {
     };
   }
 
-  const { done, total } = countGates(gateStates);
-  const progress = `${done}/${total}`;
+  const wfMeta = catalogs[workflowId];
+  const ex = wfMeta
+    ? countExecutionSummary(gateExecution ?? {}, wfMeta)
+    : { done: 0, infer: 0, total: 0, skip: 0 };
+  const progress = `DONE ${ex.done}/${ex.total}`;
   const detail = meta.gate || meta.phase || '—';
-  const text = `AI-Workflow ${progress} - ${detail}`;
+  const sessionPrefix = meta.sessionLabel ? `[${meta.sessionLabel}] ` : '';
+  const text = `${sessionPrefix}AI-Workflow ${progress} - ${detail}`;
 
   if (meta.waitForUser) {
     return {
       text,
-      tooltip: meta.nextAction ?? `${meta.phase} — ${meta.gate}\nクリックで Live Gate Flow を開く`,
+      tooltip: `${meta.nextAction ?? `${meta.phase} — ${meta.gate}`}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`,
       backgroundColor: new vscode.ThemeColor('statusBarItem.warningBackground'),
     };
   }
 
   const tooltip = meta.aiProcessing
-    ? `${meta.aiProcessing}\nクリックで Live Gate Flow を開く`
-    : `${meta.phase} — ${meta.skill}\nクリックで Live Gate Flow を開く`;
+    ? `${meta.aiProcessing}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`
+    : `${meta.phase} — ${meta.skill}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`;
 
   return { text, tooltip };
 }

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ORCH_STEP_ACTIVE, ORCH_STEP_PHASES, buildCatalogs } from './catalogs';
+import { resolveGateExecution, type GateExecutionContext } from './gateExecution';
 import type {
   ExtensionStatePayload,
   GateStatus,
@@ -13,30 +14,17 @@ import type {
 export interface PathConfig {
   reportsGlob: string;
   artifactsGlob: string;
-  maintenanceDocsGlob: string;
-  gotchasPath: string;
+  sessionDir: string;
+  trackingDir: string;
 }
 
 export function readPathConfig(): PathConfig {
   const cfg = vscode.workspace.getConfiguration('workflowProgress');
   return {
     reportsGlob: cfg.get<string>('reportsGlob', 'docs/agent-tasks/reports/*.md'),
-    artifactsGlob: cfg.get<string>('artifactsGlob', '.cursor/.artifacts/*--step*.md'),
-    maintenanceDocsGlob: cfg.get<string>('maintenanceDocsGlob', 'docs/agent-tasks/maintenance-docs/*.md'),
-    gotchasPath: cfg.get<string>('gotchasPath', 'docs/GOTCHAS.md'),
-  };
-}
-
-function emptyMeta(): StateMeta {
-  return {
-    campaign: '—',
-    report: '—',
-    phase: '—',
-    phaseSub: '—',
-    gate: '—',
-    skill: '—',
-    waitForUser: false,
-    aiProcessing: 'ワークフローを検出待ち…',
+    artifactsGlob: cfg.get<string>('artifactsGlob', '.cursor/.artifacts/*--*.md'),
+    sessionDir: cfg.get<string>('sessionDir', '.cursor/.session'),
+    trackingDir: cfg.get<string>('trackingDir', '.cursor/.tracking'),
   };
 }
 
@@ -114,6 +102,7 @@ function streamFromUri(
   gate: string,
   skill: string,
   status: StreamEvent['status'] = 'pass',
+  gateId?: string | null,
 ): StreamEvent {
   return {
     ts: fmtTs(),
@@ -124,62 +113,26 @@ function streamFromUri(
     status,
     modelRole: 'script',
     model: 'fs-watcher',
+    gateId: gateId ?? null,
   };
 }
 
-interface DetectResult {
-  workflowId: WorkflowId | null;
-  gateStates: Record<string, GateStatus>;
-  meta: StateMeta;
-  stream: StreamEvent[];
+function sessionLabelOf(sessionId: string): string {
+  return sessionId.length <= 12 ? sessionId : `${sessionId.slice(0, 8)}…`;
 }
 
-async function detectMdocs(
-  catalogs: Record<WorkflowId, WorkflowMeta>,
-  paths: PathConfig,
-): Promise<DetectResult | null> {
-  const files = (await findFiles(paths.maintenanceDocsGlob)).filter((u) => !isArchivePath(u.fsPath));
-  const pending: vscode.Uri[] = [];
-  for (const uri of files) {
-    const text = await readText(uri);
-    if (!text) continue;
-    const fm = parseFrontMatter(text);
-    const status = (fm.status || 'pending').toLowerCase();
-    if (status !== 'done') pending.push(uri);
-  }
-  if (!pending.length) return null;
+type DetectCore = Omit<ExtensionStatePayload, 'sessions' | 'selectedSessionId'>;
 
-  const metaWf = catalogs.mdocs;
-  const states = pendingStates(metaWf);
-  markPhasesDone(states, metaWf, ['pre', 'p1']);
-  states['md-read'] = 'done';
-  states['md-judge'] = 'done';
-  states['md-scale'] = 'done';
-  states['md-approve'] = 'wait';
-
-  const first = pending[0];
-  const name = basenameNoExt(first.fsPath);
-  const stream = pending.slice(0, 8).map((u) =>
-    streamFromUri(u, '② 判定', '修正候補承認', 'maintenance-docs-workflow', 'wait'),
-  );
-
-  return {
-    workflowId: 'mdocs',
-    gateStates: states,
-    meta: {
-      campaign: name,
-      report: vscode.workspace.asRelativePath(first),
-      phase: '② 判定',
-      phaseSub: '修正候補承認',
-      gate: '修正候補承認',
-      skill: 'maintenance-docs-workflow',
-      waitForUser: true,
-      nextAction: '修正候補リストを確認し、反映対象を承認してください。',
-      modelRole: 'main',
-      model: '—',
-    },
-    stream,
-  };
+function attachGateExecution(
+  core: Omit<DetectCore, 'gateExecution'>,
+  ctx: Omit<GateExecutionContext, 'gateStates' | 'stream'>,
+): DetectCore {
+  const gateExecution = resolveGateExecution({
+    ...ctx,
+    gateStates: core.gateStates,
+    stream: core.stream,
+  });
+  return { ...core, gateExecution };
 }
 
 function parseStepFromArtifact(fsPath: string): number | null {
@@ -190,11 +143,17 @@ function parseStepFromArtifact(fsPath: string): number | null {
 async function detectOrchestrator(
   catalogs: Record<WorkflowId, WorkflowMeta>,
   paths: PathConfig,
-): Promise<DetectResult | null> {
-  const reports = (await findFiles(paths.reportsGlob)).filter((u) => !isArchivePath(u.fsPath));
+  sessionId: string,
+  campaignSlug: string,
+): Promise<DetectCore | null> {
+  let reports = (await findFiles(paths.reportsGlob)).filter((u) => !isArchivePath(u.fsPath));
+  reports = reports.filter((u) => basenameNoExt(u.fsPath) === campaignSlug);
   if (!reports.length) return null;
 
-  const artifacts = await findFiles(paths.artifactsGlob);
+  const allArtifacts = await findFiles(paths.artifactsGlob);
+  const artifacts = allArtifacts.filter((u) =>
+    path.basename(u.fsPath).startsWith(`${campaignSlug}--`),
+  );
   let maxStep = 0;
   let activeStatus = 'incomplete';
   let latestArtifact: vscode.Uri | null = null;
@@ -222,8 +181,9 @@ async function detectOrchestrator(
 
   const active = ORCH_STEP_ACTIVE[maxStep] || ORCH_STEP_ACTIVE[2];
   if (activeStatus === 'complete' && maxStep < 6) {
-    // envelope complete ⇒ treat current step gates as done and tip next wait if known
-    const phase = metaWf.catalog.find((p) => p.label.startsWith(active.phase.slice(0, 1)) || p.id === `s${maxStep}`);
+    const phase = metaWf.catalog.find(
+      (p) => p.label.startsWith(active.phase.slice(0, 1)) || p.id === `s${maxStep}`,
+    );
     if (phase) {
       for (const g of phase.gates) {
         if (!metaWf.skip.includes(g.id)) states[g.id] = 'done';
@@ -238,10 +198,24 @@ async function detectOrchestrator(
 
   const report = reports[0];
   const campaign = basenameNoExt(report.fsPath);
+  const label = sessionLabelOf(sessionId);
+  const artifactBasenames = artifacts.map((u) => path.basename(u.fsPath));
+  const sessionItem = (await findFiles(`${paths.sessionDir}/${sessionId}.json`)).length > 0;
+  const trackerItem =
+    (await findFiles(`${paths.trackingDir}/tracker-${sessionId}.md`)).length > 0;
+
   const stream: StreamEvent[] = [
-    streamFromUri(report, active.phase, active.gate, 'workflow-orchestrator', active.wait ? 'wait' : 'active'),
+    streamFromUri(
+      report,
+      active.phase,
+      active.gate,
+      'workflow-orchestrator',
+      active.wait ? 'wait' : 'active',
+      'report',
+    ),
   ];
   if (latestArtifact) {
+    const step = parseStepFromArtifact(latestArtifact.fsPath);
     stream.push(
       streamFromUri(
         latestArtifact,
@@ -249,13 +223,15 @@ async function detectOrchestrator(
         `envelope step${maxStep}`,
         'session-handover',
         activeStatus === 'complete' ? 'pass' : 'active',
+        step === 1 ? 's1-env' : step === 2 ? 'g2r' : step === 3 ? 'rec3' : step === 4 ? 'rec4' : null,
       ),
     );
   }
 
-  return {
+  const coreBase: Omit<DetectCore, 'gateExecution'> = {
     workflowId: 'orchestrator',
     gateStates: states,
+    stream,
     meta: {
       campaign,
       report: vscode.workspace.asRelativePath(report),
@@ -270,87 +246,89 @@ async function detectOrchestrator(
       aiProcessing: active.wait ? undefined : `${active.phase} を進行中…`,
       modelRole: 'main',
       model: '—',
+      sessionId,
+      sessionLabel: label,
     },
-    stream,
-  };
-}
-
-async function detectGotchas(
-  catalogs: Record<WorkflowId, WorkflowMeta>,
-  paths: PathConfig,
-): Promise<DetectResult | null> {
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders?.length) return null;
-  const uri = vscode.Uri.joinPath(folders[0].uri, paths.gotchasPath);
-  const text = await readText(uri);
-  if (!text) return null;
-
-  // Unsublimated entries: bullet lines that are not struck through
-  const entries = text.split(/\r?\n/).filter((line) => /^\s*-\s+/.test(line) && !/~~/.test(line));
-  if (entries.length === 0) return null;
-
-  // Weak signal: only surface gotchas when file was recently touched OR no other WF
-  // Caller uses this only as fallback (priority 3).
-
-  const metaWf = catalogs.gotchas;
-  const states = pendingStates(metaWf);
-  markPhasesDone(states, metaWf, ['pre', 'p1']);
-  states['gt-classify'] = 'done';
-  states['gt-prior'] = 'done';
-  states['gt-approve'] = 'wait';
-
-  return {
-    workflowId: 'gotchas',
-    gateStates: states,
-    meta: {
-      campaign: 'GOTCHAS',
-      report: paths.gotchasPath,
-      phase: '② 判定',
-      phaseSub: '修復候補承認',
-      gate: '修復候補承認',
-      skill: 'maintenance-gotchas-workflow',
-      waitForUser: true,
-      nextAction: '修復候補リストを確認し、実行対象を承認してください。',
-      modelRole: 'main',
-      model: '—',
-    },
-    stream: [
-      streamFromUri(uri, '② 判定', '修復候補承認', 'maintenance-gotchas-workflow', 'wait'),
-    ],
-  };
-}
-
-export async function detectWorkspaceState(forceEmpty = false): Promise<ExtensionStatePayload> {
-  const catalogs = buildCatalogs();
-  if (forceEmpty) {
-    return {
-      workflowId: null,
-      gateStates: {},
-      stream: [],
-      meta: emptyMeta(),
-      catalogs,
-    };
-  }
-
-  const paths = readPathConfig();
-  const mdocs = await detectMdocs(catalogs, paths);
-  if (mdocs) {
-    return { ...mdocs, catalogs };
-  }
-  const orch = await detectOrchestrator(catalogs, paths);
-  if (orch) {
-    return { ...orch, catalogs };
-  }
-  const gotchas = await detectGotchas(catalogs, paths);
-  if (gotchas) {
-    return { ...gotchas, catalogs };
-  }
-
-  return {
-    workflowId: null,
-    gateStates: {},
-    stream: [],
-    meta: emptyMeta(),
     catalogs,
   };
+
+  return attachGateExecution(coreBase, {
+    workflowId: 'orchestrator',
+    meta: metaWf,
+    artifactBasenames,
+    campaignSlug: campaign,
+    hasReport: true,
+    hasSessionJson: sessionItem,
+    hasTracker: trackerItem,
+  });
+}
+
+/** Session-scoped orchestrator progress. Returns null when no matching report. */
+export async function detectOrchestratorProgress(
+  sessionId: string,
+  campaignSlug: string,
+): Promise<DetectCore | null> {
+  if (!campaignSlug) return null;
+  const catalogs = buildCatalogs();
+  const paths = readPathConfig();
+  return detectOrchestrator(catalogs, paths, sessionId, campaignSlug);
+}
+
+/** Build Step ① snapshot when turns.jsonl shows /workflow-orchestrator and reports are not ready yet. */
+export function buildOrchestratorStep1Snapshot(
+  sessionId: string,
+  turnsHint?: string,
+): DetectCore {
+  const catalogs = buildCatalogs();
+  const metaWf = catalogs.orchestrator;
+  const states = pendingStates(metaWf);
+  markPhasesDone(states, metaWf, ORCH_STEP_PHASES[1]);
+  const active = ORCH_STEP_ACTIVE[1];
+  if (states[active.gate] !== 'skipped') {
+    states[active.gate] = 'active';
+  }
+  const label = sessionLabelOf(sessionId);
+  const meta: StateMeta = {
+    campaign: '—',
+    report: '—',
+    phase: active.phase,
+    phaseSub: '実行中',
+    gate: active.gate,
+    skill: 'workflow-orchestrator',
+    waitForUser: false,
+    aiProcessing: `${active.phase} を進行中…（reports 未作成）`,
+    modelRole: 'main',
+    model: '—',
+    sessionId,
+    sessionLabel: label,
+  };
+  const stream: StreamEvent[] = [
+    {
+      ts: fmtTs(),
+      step: active.phase,
+      gate: active.gate,
+      skill: 'workflow-orchestrator',
+      prompt: turnsHint || `${sessionId}.turns.jsonl`,
+      status: 'active',
+      modelRole: 'script',
+      model: 'turns-bootstrap',
+      gateId: 'exit1',
+    },
+  ];
+  const coreBase: Omit<DetectCore, 'gateExecution'> = {
+    workflowId: 'orchestrator',
+    gateStates: states,
+    meta,
+    stream,
+    catalogs,
+  };
+  return attachGateExecution(coreBase, {
+    workflowId: 'orchestrator',
+    meta: metaWf,
+    artifactBasenames: [],
+    campaignSlug: '',
+    hasReport: false,
+    hasSessionJson: true,
+    hasTracker: false,
+  });
 }

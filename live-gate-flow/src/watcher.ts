@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { readPathConfig } from './detect';
 import type { GateStateStore } from './state';
 
-/** Debounced FileSystemWatcher over skill-kit paths. */
+/** Debounced FileSystemWatcher — write path only (orchestrator artifacts → flow log). */
 export class SkillKitWatcher implements vscode.Disposable {
   private disposables: vscode.Disposable[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -20,15 +20,16 @@ export class SkillKitWatcher implements vscode.Disposable {
     const patterns = [
       paths.reportsGlob,
       paths.artifactsGlob,
-      paths.maintenanceDocsGlob,
-      paths.gotchasPath,
+      `${paths.sessionDir}/*.json`,
+      `${paths.sessionDir}/*.turns.jsonl`,
+      `${paths.trackingDir}/tracker-*.md`,
     ];
 
     for (const pattern of patterns) {
       const watcher = vscode.workspace.createFileSystemWatcher(
         new vscode.RelativePattern(root, pattern),
       );
-      const bump = () => this.scheduleRefresh();
+      const bump = () => this.scheduleDetectAndAppend();
       watcher.onDidCreate(bump, null, this.disposables);
       watcher.onDidChange(bump, null, this.disposables);
       watcher.onDidDelete(bump, null, this.disposables);
@@ -39,16 +40,16 @@ export class SkillKitWatcher implements vscode.Disposable {
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('workflowProgress')) {
           this.start();
-          this.scheduleRefresh();
+          this.scheduleDetectAndAppend();
         }
       }),
     );
   }
 
-  private scheduleRefresh(): void {
+  private scheduleDetectAndAppend(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      void this.store.refresh();
+      void this.store.detectAndAppend();
     }, this.debounceMs);
   }
 
