@@ -2,7 +2,7 @@
   "name": "live-gate-flow",
   "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress from per-session flow logs (orchestrator write path via file watcher).",
-  "version": "0.3.7",
+  "version": "0.11.0",
   "publisher": "ryuichi-tanaka",
   "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
@@ -29,11 +29,15 @@
       },
       {
         "command": "workflowProgress.refresh",
-        "title": "AI Workflow: Reload Flow Log"
+        "title": "AI Workflow: Refresh (Detect + Restore)"
       },
       {
         "command": "workflowProgress.reset",
         "title": "AI Workflow: Clear Session Selection"
+      },
+      {
+        "command": "workflowProgress.followActive",
+        "title": "AI Workflow: Follow Active Session"
       },
       {
         "command": "workflowProgress.openFlowLogFolder",
@@ -56,12 +60,22 @@
         "workflowProgress.sessionDir": {
           "type": "string",
           "default": ".cursor/.session",
-          "description": "Directory for session state JSON files."
+          "description": "Directory for session state JSON files and {session_id}.progress.jsonl (session-progress-emitter hook)."
         },
         "workflowProgress.trackingDir": {
           "type": "string",
           "default": ".cursor/.tracking",
           "description": "Directory for tracker-{session_id}.md files."
+        },
+        "workflowProgress.mainAgentModel": {
+          "type": "string",
+          "default": "—",
+          "description": "Fallback display label for the parent orchestrator LLM (MAIN), used only when {session_id}.progress.jsonl records no model."
+        },
+        "workflowProgress.transcriptRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Override root for Cursor agent-transcripts (default: ~/.cursor/projects/{slug}/agent-transcripts). Session id is appended."
         }
       }
     }
@@ -70,6 +84,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test test/*.test.cjs",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {

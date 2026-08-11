@@ -31,6 +31,11 @@ export function activate(context: vscode.ExtensionContext): void {
       LiveGatePanel.current?.pushState(payload);
       vscode.window.setStatusBarMessage('AI Workflow: session selection cleared', 2000);
     }),
+    vscode.commands.registerCommand('workflowProgress.followActive', async () => {
+      const payload = await store.setFollowMode('follow');
+      LiveGatePanel.current?.pushState(payload);
+      vscode.window.setStatusBarMessage('AI Workflow: Follow Active Session', 2000);
+    }),
     vscode.commands.registerCommand('workflowProgress.openFlowLogFolder', async () => {
       const dir = await store.getFlowLog().ensureLogsDir();
       if (!dir) {

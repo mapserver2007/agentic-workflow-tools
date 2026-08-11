@@ -20,23 +20,24 @@ function formatView(payload: ExtensionStatePayload): {
   const wfMeta = catalogs[workflowId];
   const ex = wfMeta
     ? countExecutionSummary(gateExecution ?? {}, wfMeta)
-    : { done: 0, infer: 0, total: 0, skip: 0 };
-  const progress = `DONE ${ex.done}/${ex.total}`;
+    : { done: 0, progress: 0, skip: 0, total: 0 };
+  const counts = `DONE ${ex.done}/${ex.total}`;
   const detail = meta.gate || meta.phase || '—';
   const sessionPrefix = meta.sessionLabel ? `[${meta.sessionLabel}] ` : '';
-  const text = `${sessionPrefix}AI-Workflow ${progress} - ${detail}`;
+  const text = `${sessionPrefix}AI-Workflow ${counts} - ${detail}`;
+  const breakdown = `実行: DONE ${ex.done} / PROGRESS ${ex.progress} / SKIP ${ex.skip}`;
 
   if (meta.waitForUser) {
     return {
       text,
-      tooltip: `${meta.nextAction ?? `${meta.phase} — ${meta.gate}`}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`,
+      tooltip: `${meta.nextAction ?? `${meta.phase} — ${meta.gate}`}\n${breakdown}\nクリックで Live Gate Flow を開く`,
       backgroundColor: new vscode.ThemeColor('statusBarItem.warningBackground'),
     };
   }
 
   const tooltip = meta.aiProcessing
-    ? `${meta.aiProcessing}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`
-    : `${meta.phase} — ${meta.skill}\n実行: DONE ${ex.done} / INFER ${ex.infer}\nクリックで Live Gate Flow を開く`;
+    ? `${meta.aiProcessing}\n${breakdown}\nクリックで Live Gate Flow を開く`
+    : `${meta.phase} — ${meta.skill}\n${breakdown}\nクリックで Live Gate Flow を開く`;
 
   return { text, tooltip };
 }

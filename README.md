@@ -8,7 +8,7 @@ Cursor / VS Code 向けのエージェントワークフロー支援ツールを
 
 | Package | Description |
 |---------|-------------|
-| [live-gate-flow](./live-gate-flow/) | skill-kit ワークフローの live gate 進捗を可視化する Cursor / VS Code 拡張（flow log SoT · 実行証跡 · Attack-chain フロー · v0.3.7） |
+| [live-gate-flow](./live-gate-flow/) | skill-kit ワークフローの live gate 進捗を可視化する Cursor / VS Code 拡張（event-driven sync · v0.7.0） |
 
 ## Quick start
 

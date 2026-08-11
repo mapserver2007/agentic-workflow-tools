@@ -2,8 +2,25 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ORCH_STEP_ACTIVE, ORCH_STEP_PHASES, buildCatalogs } from './catalogs';
 import { resolveGateExecution, type GateExecutionContext } from './gateExecution';
+import {
+  buildGateActorsMap,
+  metaFromGate,
+  streamModelFields,
+} from './gateActors';
+import type { ShellRunEvidence } from './gateEvidence';
+import { shortCommand } from './gateCommandMap';
+import { loadModelConfig } from './modelConfig';
+import {
+  loadDetailEvents,
+  type ProgressEvidence,
+} from './progressLog';
+import { loadActorEvidence } from './transcripts';
+import { loadEvidenceContext, parseFrontMatter } from './evidenceContext';
+import { buildEvidenceEvents, mergeDetailEvents } from './evidenceRows';
+import { isSubagentSuccessStop } from './subagentAttribution';
 import type {
   ExtensionStatePayload,
+  GateDef,
   GateStatus,
   StateMeta,
   StreamEvent,
@@ -54,41 +71,6 @@ function markPhasesDone(
   }
 }
 
-function parseFrontMatter(text: string): Record<string, string> {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
-  if (!m) return {};
-  const out: Record<string, string> = {};
-  for (const line of m[1].split(/\r?\n/)) {
-    const kv = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(line.trim());
-    if (!kv) continue;
-    out[kv[1]] = kv[2].replace(/^["']|["']$/g, '').trim();
-  }
-  return out;
-}
-
-function basenameNoExt(fsPath: string): string {
-  return path.basename(fsPath, path.extname(fsPath));
-}
-
-function isArchivePath(fsPath: string): boolean {
-  return /[/\\]archives[/\\]/.test(fsPath);
-}
-
-async function findFiles(glob: string): Promise<vscode.Uri[]> {
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders?.length) return [];
-  return vscode.workspace.findFiles(new vscode.RelativePattern(folders[0], glob), null, 200);
-}
-
-async function readText(uri: vscode.Uri): Promise<string | null> {
-  try {
-    const data = await vscode.workspace.fs.readFile(uri);
-    return Buffer.from(data).toString('utf8');
-  } catch {
-    return null;
-  }
-}
-
 function fmtTs(d = new Date()): string {
   const h = String(d.getHours()).padStart(2, '0');
   const m = String(d.getMinutes()).padStart(2, '0');
@@ -103,7 +85,12 @@ function streamFromUri(
   skill: string,
   status: StreamEvent['status'] = 'pass',
   gateId?: string | null,
+  gateDef?: GateDef,
+  modelConfig?: Awaited<ReturnType<typeof loadModelConfig>>,
+  evidence?: Awaited<ReturnType<typeof loadActorEvidence>>,
 ): StreamEvent {
+  const actorFields =
+    gateDef && modelConfig ? streamModelFields(gateDef, modelConfig, evidence) : {};
   return {
     ts: fmtTs(),
     step,
@@ -111,9 +98,13 @@ function streamFromUri(
     skill,
     prompt: vscode.workspace.asRelativePath(uri),
     status,
-    modelRole: 'script',
-    model: 'fs-watcher',
     gateId: gateId ?? null,
+    modelRole: actorFields.modelRole,
+    model: actorFields.model,
+    agentRole: actorFields.modelRole === 'script' ? undefined : actorFields.modelRole,
+    agentModel: actorFields.modelRole === 'script' ? undefined : actorFields.model,
+    toolRole: actorFields.toolRole,
+    toolName: actorFields.toolName,
   };
 }
 
@@ -121,7 +112,18 @@ function sessionLabelOf(sessionId: string): string {
   return sessionId.length <= 12 ? sessionId : `${sessionId.slice(0, 8)}…`;
 }
 
-type DetectCore = Omit<ExtensionStatePayload, 'sessions' | 'selectedSessionId'>;
+type DetectCore = Omit<
+  ExtensionStatePayload,
+  'sessions' | 'selectedSessionId' | 'followMode'
+>;
+
+function findGateDef(metaWf: WorkflowMeta, gateId: string): GateDef | undefined {
+  for (const phase of metaWf.catalog) {
+    const g = phase.gates.find((x) => x.id === gateId);
+    if (g) return g;
+  }
+  return undefined;
+}
 
 function attachGateExecution(
   core: Omit<DetectCore, 'gateExecution'>,
@@ -135,117 +137,473 @@ function attachGateExecution(
   return { ...core, gateExecution };
 }
 
+/** stepN envelope or step1-normalize / step1-depth-triage evidence → step number. */
 function parseStepFromArtifact(fsPath: string): number | null {
-  const m = /--step(\d+)\.md$/i.exec(path.basename(fsPath));
+  const m = /--step(\d+)(?:-(?:normalize|depth-triage))?\.md$/i.exec(path.basename(fsPath));
   return m ? Number(m[1]) : null;
+}
+
+/** `--stepN.md` only. Intermediate evidence (normalize / depth-triage) is not an envelope. */
+function isExactEnvelope(name: string): boolean {
+  return /--step\d+\.md$/i.test(name);
+}
+
+const ENVELOPE_GATE_BY_STEP: Record<number, string> = {
+  1: 's1-env',
+  2: 'g2r',
+  3: 'rec3',
+  4: 'rec4',
+};
+
+/**
+ * Gate an artifact actually materializes. Intermediate step① evidence maps to its
+ * own gate, so a complete normalize / depth-triage file never stands in for the
+ * envelope gate (`s1-env`).
+ */
+function artifactGateId(name: string, step: number | null): string | null {
+  if (/--step1-normalize\.md$/i.test(name)) return 'ga';
+  if (/--step1-depth-triage\.md$/i.test(name)) return 'depth';
+  if (step == null || !isExactEnvelope(name)) return null;
+  return ENVELOPE_GATE_BY_STEP[step] ?? null;
+}
+
+function isExactStep1Envelope(name: string): boolean {
+  return /--step1\.md$/i.test(name);
+}
+
+function truthyAck(value: string | undefined): boolean {
+  if (!value) return false;
+  return /^(true|yes|y|1|acked|done|complete)$/i.test(value.trim());
+}
+
+/** Step ① tip gate from normalize / depth / step1 / ack evidence. */
+export function resolveStep1Tip(opts: {
+  artifactBasenames: string[];
+  campaignSlug: string;
+  hasReport: boolean;
+  hasRequirementsAck: boolean;
+}): { gate: string; wait: boolean; phaseSub: string; markExit1Done: boolean; tipReport: boolean } {
+  const prefix = opts.campaignSlug ? `${opts.campaignSlug}--` : '';
+  const names = opts.artifactBasenames.filter((n) => (prefix ? n.startsWith(prefix) : true));
+  const hasNormalize = names.some((n) => /--step1-normalize\.md$/i.test(n));
+  const hasDepth = names.some((n) => /--step1-depth-triage\.md$/i.test(n));
+  const hasStep1 = names.some((n) => isExactStep1Envelope(n));
+
+  if (!names.length) {
+    return { gate: 'ga', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
+  }
+  if (hasStep1 && opts.hasRequirementsAck && !opts.hasReport) {
+    return {
+      gate: 'report',
+      wait: true,
+      phaseSub: 'ユーザー待ち',
+      markExit1Done: true,
+      tipReport: true,
+    };
+  }
+  if (hasStep1) {
+    return {
+      gate: 'exit1',
+      wait: true,
+      phaseSub: 'ユーザー待ち',
+      markExit1Done: false,
+      tipReport: false,
+    };
+  }
+  if (hasNormalize && hasDepth) {
+    return { gate: 'gc', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
+  }
+  if (hasNormalize) {
+    return { gate: 'gb', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
+  }
+  if (hasDepth) {
+    return { gate: 'gc', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
+  }
+  return { gate: 'ga', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
+}
+
+const STEP1_GATE_ORDER = [
+  'ga',
+  'gb',
+  'depth',
+  'investigate',
+  'deep',
+  'gc',
+  'exit1',
+  'ticket',
+  'adr',
+  's1-env',
+] as const;
+
+function markStep1GatesBeforeTip(
+  states: Record<string, GateStatus>,
+  tipGate: string,
+  markExit1Done: boolean,
+  artifactBasenames: string[],
+  campaignSlug: string,
+): void {
+  const tipIdx = STEP1_GATE_ORDER.indexOf(tipGate as (typeof STEP1_GATE_ORDER)[number]);
+  const end = tipIdx >= 0 ? tipIdx : STEP1_GATE_ORDER.length;
+  for (let i = 0; i < end; i++) {
+    const id = STEP1_GATE_ORDER[i];
+    if (states[id] && states[id] !== 'skipped') states[id] = 'done';
+  }
+  // Envelope / normalize evidence also lights matching gates even if tip is earlier.
+  const prefix = `${campaignSlug}--`;
+  const has = (suffix: string) =>
+    artifactBasenames.some((n) => n.startsWith(prefix) && n.endsWith(suffix));
+  if (has('step1-normalize.md') && states.ga !== 'skipped') states.ga = 'done';
+  if (has('step1-depth-triage.md')) {
+    if (states.gb !== 'skipped') states.gb = 'done';
+    if (states.depth !== 'skipped') states.depth = 'done';
+  }
+  if (artifactBasenames.some((n) => n.startsWith(prefix) && isExactStep1Envelope(n))) {
+    if (states.gc !== 'skipped') states.gc = 'done';
+    // `s1-env` follows `exit1` in STEP1_GATE_ORDER: an envelope without
+    // `requirements_ack` is a draft, so it stays behind the ack gate.
+    if (markExit1Done && states['s1-env'] !== 'skipped') states['s1-env'] = 'done';
+  }
+  if (markExit1Done && states.exit1 !== 'skipped') states.exit1 = 'done';
+}
+
+function isExactStep2Envelope(name: string): boolean {
+  return /--step2\.md$/i.test(name);
+}
+
+/**
+ * Step ② tip gate from report / step2 envelope / implementation_approval evidence.
+ * Catalog order: report → g2r → g2 → po2 (single STOP).
+ */
+export function resolveStep2Tip(opts: {
+  artifactBasenames: string[];
+  campaignSlug: string;
+  hasReport: boolean;
+  envelopeStatus: string;
+  approvalStatus: string;
+  hasG2ShellEvidence: boolean;
+}): { gate: string; wait: boolean; phaseSub: string; markPo2Done: boolean } {
+  const prefix = opts.campaignSlug ? `${opts.campaignSlug}--` : '';
+  const hasStep2 = opts.artifactBasenames.some(
+    (n) => (prefix ? n.startsWith(prefix) : true) && isExactStep2Envelope(n),
+  );
+
+  if (!opts.hasReport) {
+    return { gate: 'report', wait: true, phaseSub: 'ユーザー待ち', markPo2Done: false };
+  }
+
+  if (!hasStep2) {
+    return { gate: 'g2r', wait: false, phaseSub: '実行中', markPo2Done: false };
+  }
+
+  const complete = opts.envelopeStatus === 'complete';
+  const approved = /^(approved|yes|y|true|1)$/i.test((opts.approvalStatus || '').trim());
+
+  if (complete && approved) {
+    return { gate: 'po2', wait: false, phaseSub: '実行中', markPo2Done: true };
+  }
+  if (complete) {
+    return { gate: 'po2', wait: true, phaseSub: 'ユーザー待ち', markPo2Done: false };
+  }
+
+  // Envelope present but not complete: still on mechanical gates.
+  if (opts.hasG2ShellEvidence) {
+    return { gate: 'g2', wait: false, phaseSub: '実行中', markPo2Done: false };
+  }
+  return { gate: 'g2r', wait: false, phaseSub: '実行中', markPo2Done: false };
+}
+
+const STEP2_GATE_ORDER = ['report', 'g2r', 'g2', 'po2'] as const;
+
+function markStep2GatesBeforeTip(
+  states: Record<string, GateStatus>,
+  tipGate: string,
+  markPo2Done: boolean,
+  opts: {
+    hasReport: boolean;
+    hasStep2: boolean;
+    envelopeComplete: boolean;
+  },
+): void {
+  const tipIdx = STEP2_GATE_ORDER.indexOf(tipGate as (typeof STEP2_GATE_ORDER)[number]);
+  const end = tipIdx >= 0 ? tipIdx : STEP2_GATE_ORDER.length;
+  for (let i = 0; i < end; i++) {
+    const id = STEP2_GATE_ORDER[i];
+    if (id === 'po2') continue; // STOP never bulk-done here
+    if (states[id] && states[id] !== 'skipped') states[id] = 'done';
+  }
+  if (opts.hasReport && states.report !== 'skipped') states.report = 'done';
+  if (opts.hasStep2 && states.g2r !== 'skipped') states.g2r = 'done';
+  if (opts.envelopeComplete && states.g2 !== 'skipped') states.g2 = 'done';
+  if (markPo2Done && states.po2 !== 'skipped') states.po2 = 'done';
+}
+
+/** Map progress.jsonl subagent runs → per-gate active/done (done wins). */
+export function progressGatesFromEvidence(
+  evidence: ProgressEvidence,
+): Record<string, 'active' | 'done'> {
+  const out: Record<string, 'active' | 'done'> = {};
+  for (const run of evidence.subagents) {
+    const st: 'active' | 'done' = isSubagentSuccessStop({
+      stopped: run.stopped,
+      status: run.status,
+    })
+      ? 'done'
+      : 'active';
+    for (const gateId of run.gateIds) {
+      if (out[gateId] === 'done') continue;
+      out[gateId] = st;
+    }
+  }
+  return out;
+}
+
+/** Shell command keys whose pass/fail should appear in the coarse Live stream. */
+const STREAM_SHELL_KEYS = new Set(['session-start', 'verify', 'step6', 'archive']);
+
+/**
+ * Synthesize stream rows from progress shell runs (session-start / verify / step6 / archive).
+ * Status reflects banners / exit_code; contracts still own DONE.
+ */
+function appendShellStreamEvents(
+  stream: StreamEvent[],
+  shellRuns: ShellRunEvidence[],
+  metaWf: WorkflowMeta,
+  modelConfig: Awaited<ReturnType<typeof loadModelConfig>>,
+  evidence: Awaited<ReturnType<typeof loadActorEvidence>>,
+): void {
+  for (const run of shellRuns) {
+    if (!run.commandKey || !STREAM_SHELL_KEYS.has(run.commandKey)) continue;
+    if (!run.gateIds.length) continue;
+    const status: StreamEvent['status'] =
+      run.status === 'fail' ? 'fail' : run.status === 'pass' ? 'pass' : 'active';
+    for (const gateId of run.gateIds) {
+      const gateDef = findGateDef(metaWf, gateId);
+      stream.push({
+        ts: run.at ? fmtTs(new Date(run.at)) : fmtTs(),
+        step: '',
+        gate: gateDef?.name ?? gateId,
+        skill: gateDef?.skill ?? 'session-handover',
+        prompt: shortCommand(run.command),
+        status,
+        kind: 'shell',
+        gateId,
+        ...streamModelFields(gateDef, modelConfig, evidence),
+      });
+    }
+  }
 }
 
 async function detectOrchestrator(
   catalogs: Record<WorkflowId, WorkflowMeta>,
-  paths: PathConfig,
+  _paths: PathConfig,
   sessionId: string,
   campaignSlug: string,
 ): Promise<DetectCore | null> {
-  let reports = (await findFiles(paths.reportsGlob)).filter((u) => !isArchivePath(u.fsPath));
-  reports = reports.filter((u) => basenameNoExt(u.fsPath) === campaignSlug);
-  if (!reports.length) return null;
-
-  const allArtifacts = await findFiles(paths.artifactsGlob);
-  const artifacts = allArtifacts.filter((u) =>
-    path.basename(u.fsPath).startsWith(`${campaignSlug}--`),
-  );
-  let maxStep = 0;
-  let activeStatus = 'incomplete';
-  let latestArtifact: vscode.Uri | null = null;
-
-  for (const uri of artifacts) {
-    const step = parseStepFromArtifact(uri.fsPath);
-    if (step == null) continue;
-    if (step >= maxStep) {
-      maxStep = step;
-      latestArtifact = uri;
-      const text = await readText(uri);
-      if (text) {
-        const fm = parseFrontMatter(text);
-        activeStatus = (fm.status || 'incomplete').toLowerCase();
-      }
-    }
-  }
-
-  if (maxStep === 0) maxStep = 2; // report exists ⇒ at least Step ②
+  const loaded = await loadEvidenceContext(sessionId, campaignSlug, 'orchestrator');
+  const hasReport = loaded.hasReport;
+  if (!hasReport && !loaded.artifactBasenames.length) return null;
 
   const metaWf = catalogs.orchestrator;
+  const allGates = metaWf.catalog.flatMap((p) => p.gates);
+  const [modelConfig, evidence] = await Promise.all([
+    loadModelConfig(),
+    loadActorEvidence(sessionId, allGates),
+  ]);
+  const gateActors = buildGateActorsMap(allGates, modelConfig, evidence);
+  const progressGates = loaded.progressGates;
+  const shellRuns = loaded.shellRuns;
+
+  let maxStep = loaded.maxStep;
+  const step2Status = loaded.step2Status;
+  const step2ApprovalStatus = loaded.step2ApprovalStatus;
+  const latestArtifact = loaded.latestArtifact;
+  const latestArtifactStatus = loaded.latestArtifactStatus;
+  const envelopeStatusByStep = loaded.envelopeStatusByStep;
+  const artifactFmList = loaded.context.artifacts;
+  const artifactBasenames = loaded.artifactBasenames;
+
+  const activeStatus = envelopeStatusByStep.get(maxStep) ?? 'incomplete';
+
+  if (maxStep === 0) {
+    maxStep = hasReport ? 2 : 1;
+  }
+
   const states = pendingStates(metaWf);
   const donePhases = ORCH_STEP_PHASES[maxStep] || ORCH_STEP_PHASES[1];
   markPhasesDone(states, metaWf, donePhases);
 
-  const active = ORCH_STEP_ACTIVE[maxStep] || ORCH_STEP_ACTIVE[2];
-  if (activeStatus === 'complete' && maxStep < 6) {
-    const phase = metaWf.catalog.find(
-      (p) => p.label.startsWith(active.phase.slice(0, 1)) || p.id === `s${maxStep}`,
+  const activeDefault = ORCH_STEP_ACTIVE[maxStep] || ORCH_STEP_ACTIVE[2];
+  // Explicit FM ack on step1 envelope (not just maxStep>=2 promotion).
+  const hasRequirementsAck = artifactFmList.some((a) => {
+    if (!a.basename.startsWith(`${campaignSlug}--`) || !isExactStep1Envelope(a.basename)) {
+      return false;
+    }
+    return truthyAck(a.fm.requirements_ack) || truthyAck(a.fm.requirementsAck);
+  });
+
+  const hasStep2Envelope = artifactBasenames.some(
+    (n) => n.startsWith(`${campaignSlug}--`) && isExactStep2Envelope(n),
+  );
+  const hasG2ShellEvidence =
+    !!evidence.scriptRuns.g2 || progressGates.g2 === 'done' || progressGates.g2 === 'active';
+  const po2Approved = loaded.po2Approved;
+  const step1Acked = loaded.step1Acked;
+
+  let tipGate = activeDefault.gate;
+  let tipWait = !!activeDefault.wait;
+  let phaseSub = tipWait ? 'ユーザー待ち' : '実行中';
+  let phase = activeDefault.phase;
+
+  if (maxStep === 1) {
+    const tip = resolveStep1Tip({
+      artifactBasenames,
+      campaignSlug,
+      hasReport,
+      hasRequirementsAck,
+    });
+    tipGate = tip.gate;
+    tipWait = tip.wait;
+    phaseSub = tip.phaseSub;
+    markStep1GatesBeforeTip(
+      states,
+      tip.tipReport ? 'exit1' : tipGate,
+      tip.markExit1Done,
+      artifactBasenames,
+      campaignSlug,
     );
-    if (phase) {
-      for (const g of phase.gates) {
-        if (!metaWf.skip.includes(g.id)) states[g.id] = 'done';
+    if (tip.tipReport) {
+      phase = ORCH_STEP_ACTIVE[2]?.phase ?? phase;
+    }
+  } else if (maxStep === 2) {
+    const tip = resolveStep2Tip({
+      artifactBasenames,
+      campaignSlug,
+      hasReport,
+      envelopeStatus: hasStep2Envelope ? step2Status : 'incomplete',
+      approvalStatus: step2ApprovalStatus,
+      hasG2ShellEvidence,
+    });
+    tipGate = tip.gate;
+    tipWait = tip.wait;
+    phaseSub = tip.phaseSub;
+    markStep2GatesBeforeTip(states, tipGate, tip.markPo2Done, {
+      hasReport,
+      hasStep2: hasStep2Envelope,
+      envelopeComplete: step2Status === 'complete',
+    });
+  } else if (activeStatus === 'complete' && maxStep < 6) {
+    const phaseDef = metaWf.catalog.find(
+      (p) => p.label.startsWith(activeDefault.phase.slice(0, 1)) || p.id === `s${maxStep}`,
+    );
+    if (phaseDef) {
+      for (const g of phaseDef.gates) {
+        // STOP gates stay pending/wait until explicit approval evidence.
+        if (!metaWf.skip.includes(g.id) && g.type !== 'STOP') states[g.id] = 'done';
       }
     }
   }
 
-  const tipGate = active.gate;
-  if (states[tipGate] !== 'skipped') {
-    states[tipGate] = active.wait ? 'wait' : 'active';
+  if (states[tipGate] !== 'skipped' && states[tipGate] !== 'done') {
+    states[tipGate] = tipWait ? 'wait' : 'active';
   }
 
-  const report = reports[0];
-  const campaign = basenameNoExt(report.fsPath);
+  const report = loaded.reportUri;
+  const campaign = campaignSlug;
   const label = sessionLabelOf(sessionId);
-  const artifactBasenames = artifacts.map((u) => path.basename(u.fsPath));
-  const sessionItem = (await findFiles(`${paths.sessionDir}/${sessionId}.json`)).length > 0;
-  const trackerItem =
-    (await findFiles(`${paths.trackingDir}/tracker-${sessionId}.md`)).length > 0;
+  const trackerText = loaded.context.trackerText;
+  const reportText = loaded.context.reportText;
+  const hasArchivedReport = !!loaded.context.hasArchivedReport;
+  const trackerItem = loaded.hasTracker;
 
-  const stream: StreamEvent[] = [
-    streamFromUri(
-      report,
-      active.phase,
-      active.gate,
-      'workflow-orchestrator',
-      active.wait ? 'wait' : 'active',
-      'report',
-    ),
-  ];
+  const tipGateDef = findGateDef(metaWf, tipGate);
+  const tipActor = metaFromGate(tipGateDef, modelConfig, evidence);
+
+  const stream: StreamEvent[] = [];
+  if (report) {
+    stream.push(
+      streamFromUri(
+        report,
+        phase,
+        tipGateDef?.name ?? tipGate,
+        tipGateDef?.skill ?? 'workflow-orchestrator',
+        tipWait ? 'wait' : 'active',
+        tipGate,
+        tipGateDef,
+        modelConfig,
+        evidence,
+      ),
+    );
+  } else {
+    stream.push({
+      ts: fmtTs(),
+      step: phase,
+      gate: tipGateDef?.name ?? tipGate,
+      skill: tipGateDef?.skill ?? 'workflow-orchestrator',
+      prompt: latestArtifact
+        ? vscode.workspace.asRelativePath(latestArtifact)
+        : `${campaignSlug} (report pending)`,
+      status: tipWait ? 'wait' : 'active',
+      gateId: tipGate,
+      ...streamModelFields(tipGateDef, modelConfig, evidence),
+    });
+  }
   if (latestArtifact) {
     const step = parseStepFromArtifact(latestArtifact.fsPath);
+    const envGateId = artifactGateId(path.basename(latestArtifact.fsPath), step);
+    const envGateDef = envGateId ? findGateDef(metaWf, envGateId) : undefined;
+    // Stream status is informational; DONE is decided by evidence contracts.
+    const envPassed =
+      latestArtifactStatus === 'complete' && (envGateId !== 's1-env' || step1Acked);
     stream.push(
       streamFromUri(
         latestArtifact,
         `Step ${maxStep}`,
-        `envelope step${maxStep}`,
-        'session-handover',
-        activeStatus === 'complete' ? 'pass' : 'active',
-        step === 1 ? 's1-env' : step === 2 ? 'g2r' : step === 3 ? 'rec3' : step === 4 ? 'rec4' : null,
+        envGateDef?.name ?? `envelope step${maxStep}`,
+        envGateDef?.skill ?? 'session-handover',
+        envPassed ? 'pass' : 'active',
+        envGateId,
+        envGateDef,
+        modelConfig,
+        evidence,
       ),
     );
   }
+  appendShellStreamEvents(stream, shellRuns, metaWf, modelConfig, evidence);
+
+  const progressEvents = await loadDetailEvents(sessionId, tipGate, 'orchestrator');
+  const evidenceEvents = buildEvidenceEvents('orchestrator', metaWf, loaded.context);
+  const detailEvents = mergeDetailEvents(progressEvents, evidenceEvents);
 
   const coreBase: Omit<DetectCore, 'gateExecution'> = {
     workflowId: 'orchestrator',
     gateStates: states,
+    gateActors,
     stream,
+    detailEvents,
     meta: {
       campaign,
-      report: vscode.workspace.asRelativePath(report),
-      phase: active.phase,
-      phaseSub: active.wait ? 'ユーザー待ち' : '実行中',
+      report: report ? vscode.workspace.asRelativePath(report) : '—',
+      phase,
+      phaseSub,
       gate: tipGate,
-      skill: 'workflow-orchestrator',
-      waitForUser: !!active.wait,
-      nextAction: active.wait
-        ? '次の明示指示（実装開始 / レビュー開始 等）を待っています。'
+      skill: tipActor.skill,
+      waitForUser: tipWait,
+      nextAction: tipWait
+        ? tipGate === 'report'
+          ? 'Step ② レポート作成の開始を待っています。'
+          : tipGate === 'exit1'
+            ? '調査完了の確認（requirements_ack）を待っています。'
+            : tipGate === 'po2'
+              ? '完成レポートのレビューと実装開始承認を待っています。'
+              : '次の明示指示（実装開始 / レビュー開始 等）を待っています。'
         : undefined,
-      aiProcessing: active.wait ? undefined : `${active.phase} を進行中…`,
-      modelRole: 'main',
-      model: '—',
+      aiProcessing: tipWait ? undefined : `${phase} を進行中…`,
+      agentRole: tipActor.agentRole,
+      agentModel: tipActor.agentModel,
+      toolRole: tipActor.toolRole,
+      toolName: tipActor.toolName,
+      modelRole: tipActor.agentRole ?? tipActor.toolRole,
+      model: tipActor.agentModel ?? tipActor.toolName,
       sessionId,
       sessionLabel: label,
     },
@@ -256,14 +614,23 @@ async function detectOrchestrator(
     workflowId: 'orchestrator',
     meta: metaWf,
     artifactBasenames,
+    artifacts: artifactFmList,
+    shellRuns,
+    reportText,
+    trackerText,
+    hasArchivedReport,
     campaignSlug: campaign,
-    hasReport: true,
-    hasSessionJson: sessionItem,
+    hasReport,
     hasTracker: trackerItem,
+    progressGates,
+    po2Approved,
+    step1Acked,
+    analysisDepth: loaded.context.analysisDepth,
+    subagentRuns: loaded.context.subagentRuns,
   });
 }
 
-/** Session-scoped orchestrator progress. Returns null when no matching report. */
+/** Session-scoped orchestrator progress. Null when neither report nor campaign artifacts exist. */
 export async function detectOrchestratorProgress(
   sessionId: string,
   campaignSlug: string,
@@ -274,61 +641,93 @@ export async function detectOrchestratorProgress(
   return detectOrchestrator(catalogs, paths, sessionId, campaignSlug);
 }
 
-/** Build Step ① snapshot when turns.jsonl shows /workflow-orchestrator and reports are not ready yet. */
-export function buildOrchestratorStep1Snapshot(
+/** Build Step ① snapshot when turns.jsonl shows /workflow-orchestrator and artifacts are not ready yet. */
+export async function buildOrchestratorStep1Snapshot(
   sessionId: string,
   turnsHint?: string,
-): DetectCore {
+): Promise<DetectCore> {
   const catalogs = buildCatalogs();
   const metaWf = catalogs.orchestrator;
+  const loaded = await loadEvidenceContext(sessionId, '', 'orchestrator');
+  const [modelConfig, evidence] = await Promise.all([
+    loadModelConfig(),
+    loadActorEvidence(sessionId, metaWf.catalog.flatMap((p) => p.gates)),
+  ]);
+  const allGates = metaWf.catalog.flatMap((p) => p.gates);
+  const gateActors = buildGateActorsMap(allGates, modelConfig, evidence);
   const states = pendingStates(metaWf);
   markPhasesDone(states, metaWf, ORCH_STEP_PHASES[1]);
-  const active = ORCH_STEP_ACTIVE[1];
-  if (states[active.gate] !== 'skipped') {
-    states[active.gate] = 'active';
+  // No artifacts yet → tip at ga (not exit1).
+  const tipGate = 'ga';
+  const phase = ORCH_STEP_ACTIVE[1].phase;
+  if (states[tipGate] !== 'skipped') {
+    states[tipGate] = 'active';
   }
   const label = sessionLabelOf(sessionId);
+  const tipGateDef = findGateDef(metaWf, tipGate);
+  const tipActor = metaFromGate(tipGateDef, modelConfig, evidence);
   const meta: StateMeta = {
     campaign: '—',
     report: '—',
-    phase: active.phase,
+    phase,
     phaseSub: '実行中',
-    gate: active.gate,
-    skill: 'workflow-orchestrator',
+    gate: tipGate,
+    skill: tipActor.skill,
     waitForUser: false,
-    aiProcessing: `${active.phase} を進行中…（reports 未作成）`,
-    modelRole: 'main',
-    model: '—',
+    aiProcessing: `${phase} を進行中…（reports / artifacts 未作成）`,
+    agentRole: tipActor.agentRole,
+    agentModel: tipActor.agentModel,
+    toolRole: tipActor.toolRole,
+    toolName: tipActor.toolName,
+    modelRole: tipActor.agentRole ?? tipActor.toolRole,
+    model: tipActor.agentModel ?? tipActor.toolName,
     sessionId,
     sessionLabel: label,
   };
   const stream: StreamEvent[] = [
     {
       ts: fmtTs(),
-      step: active.phase,
-      gate: active.gate,
-      skill: 'workflow-orchestrator',
+      step: phase,
+      gate: tipGateDef?.name ?? tipGate,
+      skill: tipGateDef?.skill ?? 'workflow-orchestrator',
       prompt: turnsHint || `${sessionId}.turns.jsonl`,
       status: 'active',
-      modelRole: 'script',
-      model: 'turns-bootstrap',
-      gateId: 'exit1',
+      gateId: tipGate,
+      ...streamModelFields(tipGateDef, modelConfig, evidence),
     },
   ];
+  appendShellStreamEvents(stream, loaded.shellRuns, metaWf, modelConfig, evidence);
+  const progressEvents = await loadDetailEvents(sessionId, tipGate, 'orchestrator');
+  const evidenceEvents = buildEvidenceEvents('orchestrator', metaWf, loaded.context);
+  const detailEvents = mergeDetailEvents(progressEvents, evidenceEvents);
   const coreBase: Omit<DetectCore, 'gateExecution'> = {
     workflowId: 'orchestrator',
     gateStates: states,
+    gateActors,
     meta,
     stream,
+    detailEvents,
     catalogs,
   };
   return attachGateExecution(coreBase, {
     workflowId: 'orchestrator',
     meta: metaWf,
-    artifactBasenames: [],
+    artifactBasenames: loaded.artifactBasenames,
+    artifacts: loaded.context.artifacts,
+    shellRuns: loaded.shellRuns,
+    reportText: loaded.context.reportText,
+    trackerText: loaded.context.trackerText,
+    hasArchivedReport: loaded.context.hasArchivedReport,
     campaignSlug: '',
-    hasReport: false,
-    hasSessionJson: true,
-    hasTracker: false,
+    hasReport: loaded.hasReport,
+    hasTracker: loaded.hasTracker,
+    progressGates: loaded.progressGates,
+    po2Approved: loaded.po2Approved,
+    step1Acked: loaded.step1Acked,
+    analysisDepth: loaded.context.analysisDepth,
+    subagentRuns: loaded.context.subagentRuns,
   });
 }
+
+/** Re-export for callers that still parse FM locally. */
+export { parseFrontMatter };

@@ -13,6 +13,14 @@ interface SessionStateJson {
   last_compact_at?: number | null;
 }
 
+interface SessionAcc {
+  id: string;
+  hasStateJson: boolean;
+  stateUri?: vscode.Uri;
+  progressUri?: vscode.Uri;
+  turnsUri?: vscode.Uri;
+}
+
 function workspaceRoot(): vscode.Uri | null {
   return vscode.workspace.workspaceFolders?.[0]?.uri ?? null;
 }
@@ -22,6 +30,28 @@ function isSessionStateFile(name: string): boolean {
   const base = name.slice(0, -5);
   if (base.includes('.')) return false;
   return SESSION_ID_RE.test(base);
+}
+
+/**
+ * Derive session id from `{id}.json` / `{id}.progress.jsonl` / `{id}.turns.jsonl`.
+ * Excludes `.lock` and `handoff-*.md`.
+ */
+function sessionIdFromFilename(name: string): string | null {
+  if (name.endsWith('.lock')) return null;
+  if (name.startsWith('handoff-')) return null;
+
+  if (isSessionStateFile(name)) {
+    return name.slice(0, -5);
+  }
+  if (name.endsWith('.progress.jsonl')) {
+    const id = name.slice(0, -'.progress.jsonl'.length);
+    return SESSION_ID_RE.test(id) ? id : null;
+  }
+  if (name.endsWith('.turns.jsonl')) {
+    const id = name.slice(0, -'.turns.jsonl'.length);
+    return SESSION_ID_RE.test(id) ? id : null;
+  }
+  return null;
 }
 
 function shortId(id: string): string {
@@ -65,40 +95,61 @@ function buildSessionLabel(
   return parts.join(' · ');
 }
 
-/** List Cursor sessions from `.cursor/.session/{session_id}.json`. */
+/** List Cursor sessions from state JSON and/or progress/turns jsonl (log-only). */
 export async function listSessions(): Promise<SessionListItem[]> {
   const root = workspaceRoot();
   if (!root) return [];
 
   const paths = readPathConfig();
   const sessionDir = vscode.Uri.joinPath(root, paths.sessionDir);
-  const pattern = new vscode.RelativePattern(sessionDir, '*.json');
+  const pattern = new vscode.RelativePattern(sessionDir, '*.{json,jsonl}');
 
   let files: vscode.Uri[];
   try {
-    files = await vscode.workspace.findFiles(pattern, null, 100);
+    files = await vscode.workspace.findFiles(pattern, null, 300);
   } catch {
     return [];
   }
 
-  const items: SessionListItem[] = [];
+  const byId = new Map<string, SessionAcc>();
 
   for (const uri of files) {
     const name = path.basename(uri.fsPath);
-    if (!isSessionStateFile(name)) continue;
+    const id = sessionIdFromFilename(name);
+    if (!id) continue;
 
-    const id = name.slice(0, -5);
-    const text = await readText(uri);
-    if (!text) continue;
-
-    let state: SessionStateJson = {};
-    try {
-      state = JSON.parse(text) as SessionStateJson;
-    } catch {
-      /* use defaults */
+    let acc = byId.get(id);
+    if (!acc) {
+      acc = { id, hasStateJson: false };
+      byId.set(id, acc);
     }
 
-    const trackingUri = vscode.Uri.joinPath(root, paths.trackingDir, `tracker-${id}.md`);
+    if (isSessionStateFile(name)) {
+      acc.hasStateJson = true;
+      acc.stateUri = uri;
+    } else if (name.endsWith('.progress.jsonl')) {
+      acc.progressUri = uri;
+    } else if (name.endsWith('.turns.jsonl')) {
+      acc.turnsUri = uri;
+    }
+  }
+
+  const items: SessionListItem[] = [];
+
+  for (const acc of byId.values()) {
+    let state: SessionStateJson = {};
+    if (acc.hasStateJson && acc.stateUri) {
+      const text = await readText(acc.stateUri);
+      if (text) {
+        try {
+          state = JSON.parse(text) as SessionStateJson;
+        } catch {
+          /* use defaults */
+        }
+      }
+    }
+
+    const trackingUri = vscode.Uri.joinPath(root, paths.trackingDir, `tracker-${acc.id}.md`);
     let hasTracker = false;
     try {
       await vscode.workspace.fs.stat(trackingUri);
@@ -107,22 +158,29 @@ export async function listSessions(): Promise<SessionListItem[]> {
       hasTracker = false;
     }
 
-    const turnsUri = vscode.Uri.joinPath(sessionDir, `${id}.turns.jsonl`);
-    const stateMtime = await statMtimeMs(uri);
-    const turnsMtime = await statMtimeMs(turnsUri);
-    const trackerMtime = hasTracker ? await statMtimeMs(trackingUri) : 0;
-    const lastActivityMs = Math.max(stateMtime, turnsMtime, trackerMtime);
+    const turnsUri =
+      acc.turnsUri ?? vscode.Uri.joinPath(sessionDir, `${acc.id}.turns.jsonl`);
+    const progressUri =
+      acc.progressUri ?? vscode.Uri.joinPath(sessionDir, `${acc.id}.progress.jsonl`);
 
-    const campaignHint = await resolveCampaignSlug(id);
+    const stateMtime = acc.stateUri ? await statMtimeMs(acc.stateUri) : 0;
+    const turnsMtime = await statMtimeMs(turnsUri);
+    const progressMtime = await statMtimeMs(progressUri);
+    const trackerMtime = hasTracker ? await statMtimeMs(trackingUri) : 0;
+    const lastActivityMs = Math.max(stateMtime, turnsMtime, progressMtime, trackerMtime);
+
+    const campaignHint = await resolveCampaignSlug(acc.id);
+    const promptCount = acc.hasStateJson ? (state.prompt_count ?? 0) : 0;
 
     items.push({
-      id,
-      label: buildSessionLabel(id, state.prompt_count ?? 0, hasTracker, campaignHint),
-      startedAt: state.started_at_iso,
-      promptCount: state.prompt_count ?? 0,
+      id: acc.id,
+      label: buildSessionLabel(acc.id, promptCount, hasTracker, campaignHint),
+      startedAt: acc.hasStateJson ? state.started_at_iso : undefined,
+      promptCount,
       hasTracker,
       campaignHint,
       lastActivityMs,
+      hasStateJson: acc.hasStateJson,
     });
   }
 
@@ -130,7 +188,13 @@ export async function listSessions(): Promise<SessionListItem[]> {
   return items;
 }
 
-/** Resolve orchestrator campaign slug from tracker / handoff / step envelopes. */
+/** Basename patterns that encode `{slug}--step…` campaign identity. */
+const ARTIFACT_SLUG_RE = /^(.+)--step(?:\d+(?:-(?:normalize|depth-triage))?)\.md$/i;
+
+/**
+ * Resolve orchestrator campaign slug from tracker / handoff / step1+ artifacts /
+ * step2 envelope report_path (latest mtime wins among artifact basename matches).
+ */
 export async function resolveCampaignSlug(sessionId: string): Promise<string | undefined> {
   const root = workspaceRoot();
   if (!root || !SESSION_ID_RE.test(sessionId)) return undefined;
@@ -151,12 +215,28 @@ export async function resolveCampaignSlug(sessionId: string): Promise<string | u
     if (slug) return slug;
   }
 
-  // Fallback: step2 envelope report_path for any slug (best-effort)
   const artifacts = await vscode.workspace.findFiles(
     new vscode.RelativePattern(root, paths.artifactsGlob),
     null,
     200,
   );
+
+  // Prefer newest *--stepN.md / *--step1-normalize.md / *--step1-depth-triage.md
+  let bestSlug: string | undefined;
+  let bestMtime = -1;
+  for (const uri of artifacts) {
+    const base = path.basename(uri.fsPath);
+    const m = ARTIFACT_SLUG_RE.exec(base);
+    if (!m) continue;
+    const mtime = await statMtimeMs(uri);
+    if (mtime >= bestMtime) {
+      bestMtime = mtime;
+      bestSlug = m[1];
+    }
+  }
+  if (bestSlug) return bestSlug;
+
+  // Fallback: step2 envelope report_path for any slug (best-effort)
   for (const uri of artifacts) {
     const base = path.basename(uri.fsPath);
     const m = /^(.+)--step2\.md$/i.exec(base);

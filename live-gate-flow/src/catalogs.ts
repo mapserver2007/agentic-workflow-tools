@@ -13,6 +13,8 @@ export const ORCH_CATALOG: PhaseDef[] = [
       { id: 'ga', name: '依頼内容の確認', type: 'ルール', skill: 'requirement-analysis', prompt: 'gate-a' },
       { id: 'gb', name: '仕様との整合', type: 'ルール', skill: 'requirement-analysis', prompt: 'gate-b' },
       { id: 'depth', name: '調査の深さ判定', type: 'ルール', skill: 'requirement-analysis', prompt: 'depth-check' },
+      { id: 'investigate', name: '調査作業', type: '委譲', skill: 'requirement-analysis', prompt: 'standard-investigation' },
+      { id: 'deep', name: '多角分析', type: '委譲', skill: 'deep-thinking', prompt: 'deep-thinking-ab' },
       { id: 'gc', name: '実現可否の確認', type: 'ルール', skill: 'requirement-analysis', prompt: 'gate-c' },
       { id: 'exit1', name: '調査完了確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'exit-gate-1' },
       { id: 'ticket', name: 'チケット番号確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'ticket-id' },
@@ -23,10 +25,9 @@ export const ORCH_CATALOG: PhaseDef[] = [
   {
     id: 's2', label: '② レポート作成', short: 'S2', gates: [
       { id: 'report', name: 'レポート作成', type: '成果物', skill: 'workflow-orchestrator', prompt: 'step2-report-create' },
-      { id: 'po2', name: 'PO 承認', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'po-approval-2' },
-      { id: 'g2', name: 'レポート工程の確認', type: '自動', skill: 'session-handover', prompt: 'step2' },
       { id: 'g2r', name: 'レポート完成確認', type: '自動', skill: 'session-handover', prompt: 'step2-report' },
-      { id: 'wait3', name: '実装 GO', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'impl-go-wait' },
+      { id: 'g2', name: 'レポート工程の確認', type: '自動', skill: 'session-handover', prompt: 'step2' },
+      { id: 'po2', name: 'PO 承認', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'po-approval-2' },
     ],
   },
   {
@@ -34,12 +35,14 @@ export const ORCH_CATALOG: PhaseDef[] = [
       { id: 'bound', name: '禁止事項の確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'boundaries-check' },
       { id: 'adr3', name: '設計方針の記録', type: '条件', skill: 'adr-worker', prompt: 'adr-draft' },
       { id: 'mdocs', name: '仕様書更新の起票', type: 'ルール', skill: 'maintenance-docs-workflow', prompt: 'queue-check' },
+      { id: 'impl3', name: '実装作業', type: '委譲', skill: 'workflow-orchestrator', prompt: 'step3-implementation' },
       { id: 'rec3', name: '実装結果の保存', type: '成果物', skill: 'session-handover', prompt: 'step3-envelope' },
     ],
   },
   {
     id: 's4', label: '④ テスト', short: 'S4', gates: [
       { id: 'g4e', name: '前工程の確認', type: '自動', skill: 'session-handover', prompt: 'step4-envelope-check' },
+      { id: 'test4', name: 'テスト作業', type: '委譲', skill: 'workflow-orchestrator', prompt: 'step4-testing' },
       { id: 'ggen', name: 'コード自動生成', type: '自動', skill: 'quality-gate', prompt: 'gen' },
       { id: 'g4v', name: 'ビルド・テスト', type: '自動', skill: 'quality-gate', prompt: 'verify' },
       { id: 'g4r', name: '完了チェック3項目', type: '自動', skill: 'session-handover', prompt: 'step4-report-check' },

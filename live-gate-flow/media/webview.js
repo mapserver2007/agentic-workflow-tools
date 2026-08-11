@@ -12,8 +12,15 @@
   let catalogs = {};
   let activeWfId = null;
   let gateOrder = [];
+  let gateActors = {};
   let selectedSessionId = null;
   let sessionSelectBusy = false;
+  /** Gate whose log drawer is open (null = closed). */
+  let openGateId = null;
+  /** Fine-grained progress.jsonl events (drawer only; never from coarse stream). */
+  let lastDetailEvents = [];
+  /** Drawer kind filter: all | prompt | shell | subagent */
+  let logKindFilter = 'all';
   const nodeEls = {};
   const connEls = {};
   const vertConnEls = {};
@@ -36,45 +43,83 @@
       .filter((g) => !getSkip().has(g.id));
   }
 
-  function resolveGateModels(g) {
-    if (g.skill === 'session-handover') {
-      return [{ role: 'script', model: 'workflow-gate.sh', hint: '自動スクリプト' }];
-    }
-    if (g.skill === 'quality-gate') {
-      return [{ role: 'script', model: 'quality-gate', hint: '自動スクリプト' }];
-    }
-    return [{ role: 'main', model: 'main', hint: '統括AI' }];
+  function roleLabel(role) {
+    if (role === 'main') return 'MAIN';
+    if (role === 'sub') return 'SUB';
+    if (role === 'script') return 'SCRIPT';
+    if (role === 'skill') return 'SKILL';
+    return String(role || '').toUpperCase();
   }
 
-  function renderNodeModels(models) {
-    if (!models?.length) return '';
-    return `<div class="node-models">${models.map((m) => {
-      if (m.role === 'sub') {
-        return `<div class="node-model-row sub">
-          <span class="model-connector">└</span>
-          <span class="model-role">SUB</span>
-          <span class="model-name">${esc(m.model)}</span>
-          ${m.hint ? `<span class="model-hint">${esc(m.hint)}</span>` : ''}
+  function renderNodeModels(gateId) {
+    const info = gateActors[gateId];
+    if (!info?.rows?.length) return '';
+    const agentRows = info.rows.filter((r) => r.layer === 'agent');
+    const toolRows = info.rows.filter((r) => r.layer === 'tool');
+    let html = '<div class="node-models">';
+    if (agentRows.length) {
+      html += '<div class="node-model-section agent-section">';
+      html += agentRows.map((m) => actorRowHtml(m)).join('');
+      html += '</div>';
+    }
+    if (toolRows.length) {
+      html += '<div class="node-model-section tool-section">';
+      html += toolRows.map((m) => actorRowHtml(m)).join('');
+      html += '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function actorRowHtml(m) {
+    const observed = m.observed === true;
+    const est = !observed;
+    const raw = String(m.name ?? '').trim();
+    // `—` is the "no static value configured" placeholder from the host side.
+    const hasName = raw !== '' && raw !== '—' && raw !== '-';
+    const name = hasName ? (est ? '~' + raw : raw) : '-';
+    const isAgent = m.role === 'main' || m.role === 'sub';
+    const lines = [];
+    if (m.detail) {
+      lines.push(m.detail);
+    } else if (m.role === 'script' && m.name) {
+      lines.push(m.name);
+    } else if (isAgent && est && hasName) {
+      lines.push('モデル推定 — config.yaml / mainAgentModel 設定値');
+    } else if (isAgent && est) {
+      lines.push('モデル未実測 — progress.jsonl / agent-transcripts に記録なし');
+    }
+    lines.push(est ? 'ゲート帰属: 未実測（証跡なし）' : 'ゲート帰属: 実測');
+    const title = `title="${esc(lines.join(' / '))}"`;
+    return `
+        <div class="node-model-row ${m.role}${est ? ' estimated' : ' observed'}" ${title}>
+          <span class="model-role">${roleLabel(m.role)}</span>
+          <span class="model-name">${esc(name)}</span>
         </div>`;
-      }
-      const roleLabel = m.role === 'script' ? 'SCRIPT' : 'MAIN';
-      return `<div class="node-model-row ${m.role}">
-        <span class="model-role">${roleLabel}</span>
-        <span class="model-name">${esc(m.model)}</span>
-        ${m.hint ? `<span class="model-hint">${esc(m.hint)}</span>` : ''}
-      </div>`;
-    }).join('')}</div>`;
   }
 
-  const EXEC_LABEL = {
-    done: 'DONE',
-    skip: 'SKIP',
-    infer: 'INFER',
-    active: 'ACTIVE',
-    wait: 'WAIT',
-    fail: 'FAIL',
-    pending: 'PENDING',
-  };
+  /**
+   * Map gate execution evidence → box badge. `infer` (progress marked the phase
+   * done but nothing proves the gate ran) is SKIP, not DONE.
+   */
+  function executionBadge(ex) {
+    if (ex === 'done') return { label: 'DONE', cls: 'exec-done' };
+    if (ex === 'active' || ex === 'wait' || ex === 'fail') return { label: 'PROGRESS', cls: 'exec-progress' };
+    return { label: 'SKIP', cls: 'exec-skip' };
+  }
+
+  /** Flow logs written before execution evidence existed fall back to progress states. */
+  function effectiveExecution(states, execution) {
+    if (execution && Object.keys(execution).length) return execution;
+    const out = {};
+    gateOrder.forEach((g) => {
+      const st = states?.[g.id];
+      if (st === 'done' || st === 'active' || st === 'wait' || st === 'fail') out[g.id] = st;
+      else if (st === 'skipped') out[g.id] = 'skip';
+      else out[g.id] = 'pending';
+    });
+    return out;
+  }
 
   function esc(s) {
     return String(s ?? '')
@@ -131,8 +176,11 @@
         el.className = 'node';
         el.id = 'node-' + g.id;
         el.dataset.gateId = g.id;
-        const models = resolveGateModels(g);
-        el.innerHTML = `<div class="node-head"><div class="node-title">${esc(g.name)}</div><span class="exec-badge exec-pending" id="exec-${g.id}">PENDING</span></div><div class="node-type">${esc(g.type)}</div>${renderNodeModels(models)}`;
+        el.setAttribute('role', 'button');
+        el.setAttribute('tabindex', '0');
+        el.title = `${g.name} — クリックでイベントログを表示`;
+        const models = renderNodeModels(g.id);
+        el.innerHTML = `<div class="node-head"><div class="node-title">${esc(g.name)}</div><span class="exec-badge" id="exec-${g.id}" hidden></span></div><div class="node-type">${esc(g.type)}</div>${models}`;
         nodesWrap.appendChild(el);
         nodeEls[g.id] = el;
       });
@@ -172,6 +220,13 @@
     return false;
   }
 
+  /** True when the edge from→to was actually traversed (or leads to the current frontier). */
+  function isSegmentTraversed(fromId, toId, states, execution, currentId) {
+    if (!isGateReached(fromId, states, execution)) return false;
+    if (toId === currentId) return true;
+    return isGateReached(toId, states, execution);
+  }
+
   function findCurrentGateId(states, execution, meta) {
     for (const g of gateOrder) {
       const st = states?.[g.id];
@@ -185,9 +240,15 @@
     return last;
   }
 
-  function wrapRect() {
+  /**
+   * Origin of the overlay coordinate space. The chain scrolls horizontally, so
+   * points are kept in content space (scroll offset folded in) — the SVG is
+   * absolutely positioned and scrolls with the content.
+   */
+  function wrapOrigin() {
     const wrap = document.getElementById('chain-wrap');
-    return { wrap, wr: wrap.getBoundingClientRect() };
+    const r = wrap.getBoundingClientRect();
+    return { wrap, left: r.left - wrap.scrollLeft, top: r.top - wrap.scrollTop };
   }
 
   /** Gap between node box edge and SVG path endpoint (px). */
@@ -196,21 +257,23 @@
   const MIN_VERTICAL_PX = 12;
   /** Extra endpoint offset for cross-phase marker-end (horizontal entry). */
   const CROSS_MARKER_CLEARANCE = 8;
+  /** Horizontal padding of `.chain-wrap` (keep in sync with webview.css). */
+  const CHAIN_SIDE_PADDING = 6;
 
   function nodePoint(gateId, point, opts = {}) {
     const el = nodeEls[gateId];
     if (!el) return null;
-    const { wr } = wrapRect();
+    const origin = wrapOrigin();
     const r = el.getBoundingClientRect();
-    const cx = r.left + r.width / 2 - wr.left;
-    const cy = r.top + r.height / 2 - wr.top;
+    const cx = r.left + r.width / 2 - origin.left;
+    const cy = r.top + r.height / 2 - origin.top;
     const markerExtra = opts.withMarkerEnd ? (opts.crossPhase ? CROSS_MARKER_CLEARANCE : 0) : 0;
     const inset = EDGE_INSET + markerExtra;
     switch (point) {
-      case 'bottom': return { x: cx, y: r.bottom - wr.top + EDGE_INSET };
-      case 'top': return { x: cx, y: r.top - wr.top - EDGE_INSET };
-      case 'right': return { x: r.right - wr.left + EDGE_INSET, y: cy };
-      case 'left': return { x: r.left - wr.left - inset, y: cy };
+      case 'bottom': return { x: cx, y: r.bottom - origin.top + EDGE_INSET };
+      case 'top': return { x: cx, y: r.top - origin.top - EDGE_INSET };
+      case 'right': return { x: r.right - origin.left + EDGE_INSET, y: cy };
+      case 'left': return { x: r.left - origin.left - inset, y: cy };
       default: return { x: cx, y: cy };
     }
   }
@@ -271,8 +334,11 @@
     g.appendChild(p);
   }
 
+  /** Overlay spans the scrollable content, not just the visible pane. */
   function syncFlowSvgSize(wrap, svg) {
-    const w = Math.max(1, wrap.clientWidth);
+    const chain = document.getElementById('chain');
+    const contentW = chain ? chain.scrollWidth + 2 * CHAIN_SIDE_PADDING : 0;
+    const w = Math.max(1, wrap.clientWidth, contentW);
     const h = Math.max(1, wrap.clientHeight);
     svg.setAttribute('width', String(w));
     svg.setAttribute('height', String(h));
@@ -299,12 +365,11 @@
     for (let i = 0; i < gateOrder.length - 1; i += 1) {
       const fromId = gateOrder[i].id;
       const toId = gateOrder[i + 1].id;
+      if (!isSegmentTraversed(fromId, toId, states, execution, currentId)) continue;
+
       const spec = segmentSpec(fromId, toId);
       if (!spec) continue;
       const { d, crossPhase } = spec;
-      appendPath('flow-edges-base', d, 'flow-edge flow-edge-base');
-
-      if (!isGateReached(fromId, states, execution)) continue;
 
       const fromEx = execution?.[fromId] || (states?.[fromId] === 'done' ? 'infer' : '');
       const isActiveSeg = toId === currentId;
@@ -391,36 +456,36 @@
   }
 
   function resetChain() {
-    Object.values(nodeEls).forEach((el) => { el.className = 'node'; });
+    Object.values(nodeEls).forEach((el) => { el.className = 'node off'; });
     Object.values(connEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
     Object.values(vertConnEls).forEach((el) => el.classList.remove('lit', 'lit-infer', 'lit-active'));
     document.querySelectorAll('.chain-phase-hdr').forEach((h) => h.classList.remove('active', 'done'));
     lastFlowContext = null;
   }
 
-  function applyExecutionBadges(execution) {
-    const skip = getSkip();
+  function applyGateBadges(execution) {
     gateOrder.forEach((g) => {
       const slot = document.getElementById('exec-' + g.id);
       if (!slot) return;
-      const st = skip.has(g.id) ? 'skip' : (execution?.[g.id] || 'pending');
-      slot.className = 'exec-badge exec-' + st;
-      slot.textContent = EXEC_LABEL[st] || String(st).toUpperCase();
+      const badge = executionBadge(execution?.[g.id]);
+      slot.hidden = false;
+      slot.className = 'exec-badge ' + badge.cls;
+      slot.textContent = badge.label;
     });
   }
 
   function executionSummary(execution) {
     const visible = gateOrder;
     let done = 0;
+    let progress = 0;
     let skip = 0;
-    let infer = 0;
     visible.forEach((g) => {
-      const st = execution?.[g.id] || 'pending';
-      if (st === 'done') done += 1;
-      else if (st === 'skip') skip += 1;
-      else if (st === 'infer') infer += 1;
+      const label = executionBadge(execution?.[g.id]).label;
+      if (label === 'DONE') done += 1;
+      else if (label === 'PROGRESS') progress += 1;
+      else skip += 1;
     });
-    return { done, skip, infer, total: visible.length };
+    return { done, progress, skip, total: visible.length };
   }
 
   function setStatusBanner(waitForUser, body) {
@@ -433,74 +498,32 @@
     bodyEl.textContent = body || '—';
   }
 
-  function parseStreamTs(ts) {
-    if (/^\d{2}:\d{2}:\d{2}$/.test(ts || '')) {
-      const [h, m, s] = ts.split(':').map(Number);
-      return h * 3600 + m * 60 + s;
-    }
-    const iso = Date.parse(ts || '');
-    if (!Number.isNaN(iso)) return iso;
-    const m = /^T\+(\d+):(\d+)$/.exec(ts || '');
-    if (!m) return 0;
-    return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
-  }
-
-  function sortStreamDesc(events) {
-    return events.slice().sort((a, b) => parseStreamTs(b.ts) - parseStreamTs(a.ts));
-  }
-
-  function renderStreamRow(ev) {
-    const gateCls = ev.status === 'fail' ? 'fail' : ev.status === 'wait' ? 'wait' : '';
-    const modelCls = ev.modelRole || 'main';
-    return `<tr>
-      <td class="c-time">${esc(ev.ts)}</td>
-      <td class="c-step">${esc(ev.step)}</td>
-      <td class="c-gate ${gateCls}">${esc(ev.gate)}</td>
-      <td class="c-skill">${esc(ev.skill)}</td>
-      <td class="c-model ${modelCls}"><span class="model-tag">${esc(ev.modelRole || '—')}</span>${esc(ev.model || '—')}</td>
-      <td class="c-prompt">${esc(ev.prompt)}</td>
-    </tr>`;
-  }
-
-  function resetStream(events) {
-    document.getElementById('stream-body').innerHTML =
-      sortStreamDesc(events || []).map(renderStreamRow).join('');
-  }
-
-  function renderFromStates(states, streamEvents, meta, execution) {
+  function renderFromStates(states, meta, execution) {
     resetChain();
+    const gateExec = effectiveExecution(states, execution);
     let prevDone = null;
     gateOrder.forEach((g) => {
-      const st = states[g.id];
-      if (st === 'skipped') { nodeEls[g.id]?.classList.add('skipped'); return; }
-      if (st === 'done') { applyGateVisual(g.id, 'done', prevDone); prevDone = g.id; }
+      if (states[g.id] === 'skipped') { nodeEls[g.id]?.classList.add('skipped'); return; }
+      if (gateExec[g.id] === 'done') { applyGateVisual(g.id, 'done', prevDone); prevDone = g.id; }
     });
     gateOrder.forEach((g) => {
-      const st = states[g.id];
+      const st = gateExec[g.id];
+      if (states[g.id] === 'skipped') return;
       if (st === 'active' || st === 'wait' || st === 'fail') applyGateVisual(g.id, st, prevDone);
     });
 
-    applyExecutionBadges(execution || {});
+    applyGateBadges(gateExec);
 
-    const ex = executionSummary(execution || {});
-    document.getElementById('stat-done').textContent = String(ex.done);
-    document.getElementById('stat-infer').textContent = String(ex.infer);
-    document.getElementById('stat-total').textContent = String(ex.total);
-    document.getElementById('b-gates').textContent = `DONE ${ex.done} / INFER ${ex.infer} / ${ex.total}`;
+    const ex = executionSummary(gateExec);
+    document.getElementById('b-gates').textContent =
+      `DONE ${ex.done} / PROGRESS ${ex.progress} / SKIP ${ex.skip}`;
     document.getElementById('b-campaign').textContent = meta.campaign || '—';
     document.getElementById('b-report').textContent = meta.report || '—';
-    document.getElementById('stat-phase').textContent = meta.phase || '—';
-    document.getElementById('stat-phase-sub').textContent = meta.phaseSub || '—';
-    document.getElementById('stat-gate').textContent = meta.gate || '—';
-    document.getElementById('stat-skill').textContent = meta.skill || '—';
-    document.getElementById('stat-model-role').textContent = meta.modelRole || '—';
-    document.getElementById('stat-model-name').textContent = meta.model || '—';
     setStatusBanner(
       meta.waitForUser,
       meta.waitForUser ? meta.nextAction : meta.aiProcessing,
     );
-    resetStream(streamEvents);
-    requestAnimationFrame(() => updateFlowGraph(states, execution || {}, meta));
+    requestAnimationFrame(() => updateFlowGraph(states, gateExec, meta));
   }
 
   function renderSessionSelect(sessions, selectedId) {
@@ -553,22 +576,187 @@
     document.getElementById('b-campaign').textContent = '—';
     document.getElementById('b-report').textContent = '—';
     document.getElementById('b-gates').textContent = '—';
-    document.getElementById('stat-done').textContent = '0';
-    document.getElementById('stat-infer').textContent = '0';
-    document.getElementById('stat-total').textContent = '0';
-    document.getElementById('stat-phase').textContent = '—';
-    document.getElementById('stat-phase-sub').textContent = '—';
-    document.getElementById('stat-gate').textContent = '—';
-    document.getElementById('stat-skill').textContent = '—';
-    document.getElementById('stat-model-role').textContent = '—';
-    document.getElementById('stat-model-name').textContent = '—';
     const body = meta?.aiProcessing || 'ワークフローを検出待ち…';
     setStatusBanner(false, body);
-    resetStream([]);
+  }
+
+  /* ---- Gate event log drawer ---------------------------------------- */
+
+  function markSelectedNode(gateId) {
+    Object.entries(nodeEls).forEach(([id, el]) => {
+      el.classList.toggle('selected', id === gateId);
+    });
+  }
+
+  function syncLogFilterChips() {
+    document.querySelectorAll('#gate-log-filters .log-filter').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.kind === logKindFilter);
+    });
+  }
+
+  function setLogKindFilter(kind) {
+    logKindFilter = kind || 'all';
+    syncLogFilterChips();
+    renderGateLogDrawer();
+  }
+
+  /**
+   * The drawer overlays the flow, so open it on the side that does not cover the
+   * clicked gate. When both sides would cover it, keep the side with more clearance.
+   */
+  function drawerSideForGate(gateId, drawer) {
+    const el = nodeEls[gateId];
+    if (!el) return 'right';
+    const w = drawer.getBoundingClientRect().width || 440;
+    const r = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const coveredOnRight = r.right > vw - w;
+    const coveredOnLeft = r.left < w;
+    if (coveredOnRight && !coveredOnLeft) return 'left';
+    if (coveredOnLeft && !coveredOnRight) return 'right';
+    if (coveredOnLeft && coveredOnRight) {
+      return r.left > vw - r.right ? 'left' : 'right';
+    }
+    return 'right';
+  }
+
+  /**
+   * Pin the off-screen start transform without animating it, then flush layout
+   * before opening. Relying on the stylesheet value alone skips the slide on the
+   * first click and whenever the side flips within the same frame.
+   */
+  function openDrawerOnSide(drawer, side) {
+    const wantLeft = side === 'left';
+    if (drawer.classList.contains('open') && drawer.classList.contains('side-left') === wantLeft) {
+      return;
+    }
+    drawer.classList.remove('open');
+    drawer.classList.toggle('side-left', wantLeft);
+    drawer.style.transition = 'none';
+    drawer.style.transform = wantLeft ? 'translateX(-100%)' : 'translateX(100%)';
+    void drawer.offsetWidth;
+    drawer.style.transition = '';
+    drawer.style.transform = '';
+    drawer.classList.add('open');
+  }
+
+  function openGateDrawer(gateId) {
+    const drawer = document.getElementById('gate-drawer');
+    // Measure before the open transition so the node position is the clicked one.
+    const side = drawerSideForGate(gateId, drawer);
+    openGateId = gateId;
+    openDrawerOnSide(drawer, side);
+    drawer.setAttribute('aria-hidden', 'false');
+    markSelectedNode(gateId);
+    renderGateLogDrawer();
+    vscode.postMessage({ type: 'openGateLog', gateId });
+  }
+
+  function closeGateDrawer() {
+    if (!openGateId) return;
+    openGateId = null;
+    logKindFilter = 'all';
+    syncLogFilterChips();
+    const drawer = document.getElementById('gate-drawer');
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+    markSelectedNode(null);
+    vscode.postMessage({ type: 'closeGateLog' });
+  }
+
+  function logClock(ts) {
+    if (!ts) return '--:--:--';
+    const ms = Date.parse(ts);
+    if (Number.isNaN(ms)) return ts;
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function kindBadgeLabel(kind) {
+    if (kind === 'evidence') return 'GATE';
+    if (kind === 'prompt') return 'PROMPT';
+    if (kind === 'shell') return 'SHELL';
+    if (kind === 'subagent_start' || kind === 'subagent_stop') return 'SUBAGENT';
+    return String(kind || 'EVENT').toUpperCase();
+  }
+
+  function kindFilterMatch(ev, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'subagent') {
+      return ev.kind === 'subagent_start' || ev.kind === 'subagent_stop';
+    }
+    if (filter === 'evidence') return ev.kind === 'evidence';
+    return ev.kind === filter;
+  }
+
+  function detailItemHtml(ev) {
+    const status =
+      ev.status === 'fail'
+        ? 'fail'
+        : ev.status === 'info'
+          ? 'info'
+          : ev.status === 'active' || ev.status === 'wait'
+            ? ev.status
+            : 'done';
+    const kindCls = esc(ev.kind || 'event');
+    const actor = ev.agentModel || ev.model || '';
+    const step = ev.step ? `${ev.step} · ` : '';
+    const detail = actor
+      ? `<div class="log-detail">${esc(actor)}</div>`
+      : '';
+    return `
+      <div class="log-item ${status}">
+        <div class="log-item-head">
+          <span class="log-time">${esc(logClock(ev.ts))}</span>
+          <span class="log-kind ${kindCls}">${esc(kindBadgeLabel(ev.kind))}</span>
+        </div>
+        <div class="log-label">${esc(step + (ev.prompt || ''))}</div>
+        ${detail}
+      </div>`;
+  }
+
+  /** Drawer body from detailEvents (gate + kind filters). Coarse stream is not shown. */
+  function renderGateLogDrawer() {
+    const logEl = document.getElementById('drawer-log');
+    if (!logEl || !openGateId) return;
+
+    const nearBottom =
+      logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    const events = (lastDetailEvents || []).filter(
+      (ev) => ev.gateId === openGateId && kindFilterMatch(ev, logKindFilter),
+    );
+    logEl.innerHTML = events.length
+      ? events.map(detailItemHtml).join('')
+      : '<div class="drawer-empty">このゲートの証跡・観測イベントはありません（未達の GATE はグレー、SHELL FAIL は赤、判定不能は橙）。</div>';
+    if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function renderGateLog(log) {
+    if (!log || log.gateId !== openGateId) return;
+
+    document.getElementById('drawer-phase').textContent = log.phaseLabel || '—';
+    document.getElementById('drawer-title').textContent = log.gateName || log.gateId;
+    document.getElementById('drawer-type').textContent = log.gateType || '—';
+    document.getElementById('drawer-skill').textContent = log.skill || '—';
+    document.getElementById('drawer-live').hidden = !log.sessionId;
+
+    const badge = executionBadge(log.execution);
+    const badgeEl = document.getElementById('drawer-badge');
+    badgeEl.className = 'exec-badge ' + badge.cls;
+    badgeEl.textContent = badge.label;
+
+    document.getElementById('drawer-actors').innerHTML = (log.actors || [])
+      .map(actorRowHtml)
+      .join('');
+
+    renderGateLogDrawer();
   }
 
   function applyPayload(payload) {
     if (payload.catalogs) catalogs = payload.catalogs;
+    gateActors = payload.gateActors || {};
+    lastDetailEvents = payload.detailEvents || [];
     renderSessionSelect(payload.sessions || [], payload.selectedSessionId ?? null);
 
     const restoredBadge = document.getElementById('b-restored');
@@ -576,20 +764,34 @@
       restoredBadge.hidden = !payload.restoredFromLog;
     }
 
+    const followMode = payload.followMode === 'pin' ? 'pin' : 'follow';
+    const followBadge = document.getElementById('b-follow-mode');
+    const followBtn = document.getElementById('btn-follow');
+    if (followBadge) {
+      followBadge.textContent = followMode === 'follow' ? 'Follow' : 'Pinned';
+      followBadge.classList.toggle('badge-follow', followMode === 'follow');
+      followBadge.classList.toggle('badge-pinned', followMode === 'pin');
+    }
+    if (followBtn) {
+      followBtn.hidden = followMode === 'follow';
+      followBtn.disabled = followMode === 'follow';
+    }
+
     if (!payload.workflowId) {
+      closeGateDrawer();
       applyEmpty(payload.meta || {});
       return;
     }
     if (payload.workflowId !== activeWfId) {
       activeWfId = payload.workflowId;
-      rebuildGateOrder();
-      buildChain();
-    } else if (!document.getElementById('chain').children.length) {
-      rebuildGateOrder();
-      buildChain();
     }
+    rebuildGateOrder();
+    buildChain();
     document.getElementById('b-workflow').textContent = wf()?.label || payload.workflowId;
-    renderFromStates(payload.gateStates || {}, payload.stream || [], payload.meta || {}, payload.gateExecution || {});
+    renderFromStates(payload.gateStates || {}, payload.meta || {}, payload.gateExecution || {});
+    // Node elements are rebuilt on every payload; restore the drawer selection.
+    markSelectedNode(openGateId);
+    if (openGateId) renderGateLogDrawer();
   }
 
   window.addEventListener('message', (event) => {
@@ -597,11 +799,17 @@
     if (!msg || !msg.type) return;
     if (msg.type === 'init' || msg.type === 'state') {
       applyPayload(msg.payload || {});
+    } else if (msg.type === 'gateLog') {
+      renderGateLog(msg.payload);
     }
   });
 
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
     vscode.postMessage({ type: 'refresh' });
+  });
+
+  document.getElementById('btn-follow')?.addEventListener('click', () => {
+    vscode.postMessage({ type: 'followActive' });
   });
 
   document.getElementById('session-select')?.addEventListener('change', (e) => {
@@ -610,6 +818,41 @@
     if (sessionId === selectedSessionId) return;
     selectedSessionId = sessionId;
     vscode.postMessage({ type: 'selectSession', sessionId });
+  });
+
+  // Single document-level handler: a node toggles the drawer, a click anywhere
+  // outside the drawer closes it. Splitting this across elements would let the
+  // outside-click close race with the node-click open.
+  document.addEventListener('click', (e) => {
+    const target = e.target;
+    const filterBtn = target?.closest?.('#gate-log-filters .log-filter');
+    if (filterBtn) {
+      setLogKindFilter(filterBtn.dataset.kind || 'all');
+      return;
+    }
+    const gateId = target?.closest?.('.node')?.dataset?.gateId;
+    if (gateId) {
+      if (gateId === openGateId) closeGateDrawer();
+      else openGateDrawer(gateId);
+      return;
+    }
+    if (!openGateId) return;
+    if (target?.closest?.('#gate-drawer')) return;
+    closeGateDrawer();
+  });
+
+  document.getElementById('chain')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const gateId = e.target?.closest?.('.node')?.dataset?.gateId;
+    if (!gateId) return;
+    e.preventDefault();
+    openGateDrawer(gateId);
+  });
+
+  document.getElementById('drawer-close')?.addEventListener('click', closeGateDrawer);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeGateDrawer();
   });
 
   const chainWrap = document.getElementById('chain-wrap');

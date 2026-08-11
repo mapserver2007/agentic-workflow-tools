@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { ExtensionStatePayload, HostToWebviewMessage, WebviewToHostMessage } from './types';
 import type { GateStateStore } from './state';
+import { buildGateLog } from './gateEvents';
 
 export class LiveGatePanel {
   public static current: LiveGatePanel | undefined;
@@ -9,6 +10,8 @@ export class LiveGatePanel {
   private readonly panel: vscode.WebviewPanel;
   private readonly disposables: vscode.Disposable[] = [];
   private unsub: (() => void) | undefined;
+  /** Gate whose log drawer is open; kept so live updates can be pushed to it. */
+  private openGateId: string | null = null;
 
   private constructor(
     panel: vscode.WebviewPanel,
@@ -28,8 +31,17 @@ export class LiveGatePanel {
           const payload = await this.store.refresh();
           this.post({ type: 'state', payload });
         } else if (msg.type === 'selectSession') {
+          this.openGateId = null;
           const payload = await this.store.setSelectedSession(msg.sessionId);
           this.post({ type: 'state', payload });
+        } else if (msg.type === 'followActive') {
+          const payload = await this.store.setFollowMode('follow');
+          this.post({ type: 'state', payload });
+        } else if (msg.type === 'openGateLog') {
+          this.openGateId = msg.gateId;
+          await this.postGateLog(msg.gateId);
+        } else if (msg.type === 'closeGateLog') {
+          this.openGateId = null;
         }
       },
       null,
@@ -38,7 +50,17 @@ export class LiveGatePanel {
 
     this.unsub = this.store.onChange((payload) => {
       this.post({ type: 'state', payload });
+      if (this.openGateId) void this.postGateLog(this.openGateId);
     });
+  }
+
+  /** Build and push the per-gate event log (drawer content). */
+  private async postGateLog(gateId: string): Promise<void> {
+    const payload = this.store.get();
+    const sessionId = this.store.getSelectedSessionId();
+    const entries = sessionId ? await this.store.getFlowLog().readEntries(sessionId) : [];
+    const log = await buildGateLog(gateId, sessionId, entries, payload);
+    this.post({ type: 'gateLog', payload: log });
   }
 
   public static show(extensionUri: vscode.Uri, store: GateStateStore): LiveGatePanel {
@@ -87,18 +109,19 @@ export class LiveGatePanel {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';" />
   <link rel="stylesheet" href="${cssUri}" />
-  <title>AI Workflow Live Gate Flow</title>
+  <title>AGENTIC WORKFLOW LIVE GATE FLOW</title>
 </head>
 <body>
   <div class="page">
-    <div class="eyebrow">AI workflow · live gate visualization</div>
-    <h1>Workflow progress — live gate flow</h1>
+    <h1><strong>AGENTIC WORKFLOW LIVE GATE FLOW</strong></h1>
 
     <div class="session-row">
       <label class="session-label" for="session-select">Session</label>
       <select class="session-select" id="session-select" aria-label="セッションを選択">
         <option value="">— セッションを選択 —</option>
       </select>
+      <span class="badge badge-follow" id="b-follow-mode">Follow</span>
+      <button class="btn" id="btn-follow" type="button" hidden>Follow</button>
       <span class="badge" id="b-restored" hidden>restored from log</span>
     </div>
 
@@ -110,29 +133,6 @@ export class LiveGatePanel {
       <button class="btn" id="btn-refresh" type="button">Refresh</button>
     </div>
 
-    <div class="stats">
-      <div class="stat-card">
-        <div class="stat-label">Executed (DONE)</div>
-        <div class="stat-value"><span id="stat-done">0</span><span style="font-size:0.85rem;color:var(--muted)"> / <span id="stat-total">0</span></span></div>
-        <div class="stat-sub">INFER（推定のみ）: <span id="stat-infer">0</span></div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Active phase</div>
-        <div class="stat-value" id="stat-phase" style="font-size:1.05rem">—</div>
-        <div class="stat-sub" id="stat-phase-sub">—</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Current gate</div>
-        <div class="stat-value" id="stat-gate" style="font-size:0.95rem">—</div>
-        <div class="stat-sub" id="stat-skill">—</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">AI model</div>
-        <div class="stat-value" id="stat-model-role" style="font-size:0.95rem">—</div>
-        <div class="stat-sub" id="stat-model-name">—</div>
-      </div>
-    </div>
-
     <div class="status-banner mode-processing" id="status-banner">
       <div class="status-label" id="status-label">AI PROCESSING</div>
       <div class="status-body" id="status-body">—</div>
@@ -140,13 +140,6 @@ export class LiveGatePanel {
 
     <section class="panel chain-panel">
       <h2>LIVE GATE FLOW</h2>
-      <p class="hint">Attack-chain 風の経路表示 · 実線=DONE実行済 / 点線=INFER推定 / 橙点線=現在位置</p>
-      <div class="flow-legend" aria-hidden="true">
-        <span class="legend-item"><i class="legend-line legend-done"></i>DONE 経路</span>
-        <span class="legend-item"><i class="legend-line legend-infer"></i>INFER 経路</span>
-        <span class="legend-item"><i class="legend-line legend-active"></i>現在フロント</span>
-        <span class="legend-item"><i class="legend-line legend-base"></i>未到達</span>
-      </div>
       <div class="chain-wrap" id="chain-wrap">
         <div class="chain" id="chain"></div>
         <svg class="flow-svg" id="flow-svg" aria-hidden="true">
@@ -184,35 +177,37 @@ export class LiveGatePanel {
           ワークフロー未検出 — セッションを選択し、flow log / reports・artifacts の更新を待機しています
         </div>
       </div>
-    </section>
-
-    <section class="panel">
-      <h2>Live gate stream</h2>
-      <div class="stream">
-        <table class="stream-table">
-          <colgroup>
-            <col class="col-time">
-            <col class="col-step">
-            <col class="col-gate">
-            <col class="col-skill">
-            <col class="col-model">
-            <col class="col-prompt">
-          </colgroup>
-          <thead>
-            <tr>
-              <th>time</th>
-              <th>step</th>
-              <th>gate</th>
-              <th>skill</th>
-              <th>model</th>
-              <th>prompt</th>
-            </tr>
-          </thead>
-          <tbody id="stream-body"></tbody>
-        </table>
-      </div>
+      <div class="chain-hint">ゲートをクリックすると、証跡（GATE）と観測イベントを時系列表示します（右側／重なる場合は左側）。</div>
     </section>
   </div>
+
+  <aside class="gate-drawer" id="gate-drawer" aria-hidden="true" aria-label="ゲートイベントログ">
+    <div class="drawer-head">
+      <div class="drawer-title-row">
+        <div>
+          <div class="drawer-eyebrow" id="drawer-phase">—</div>
+          <div class="drawer-title" id="drawer-title">—</div>
+        </div>
+        <button class="drawer-close" id="drawer-close" type="button" aria-label="閉じる">×</button>
+      </div>
+      <div class="drawer-badges">
+        <span class="exec-badge" id="drawer-badge">—</span>
+        <span class="drawer-chip" id="drawer-type">—</span>
+        <span class="drawer-chip" id="drawer-skill">—</span>
+        <span class="drawer-live" id="drawer-live"><span class="live-dot"></span>LIVE</span>
+      </div>
+    </div>
+    <div class="drawer-actors" id="drawer-actors"></div>
+    <div class="gate-log-filters" id="gate-log-filters" role="group" aria-label="イベント種別フィルタ">
+      <button type="button" class="log-filter active" data-kind="all">ALL</button>
+      <button type="button" class="log-filter" data-kind="evidence">GATE</button>
+      <button type="button" class="log-filter" data-kind="prompt">PROMPT</button>
+      <button type="button" class="log-filter" data-kind="shell">SHELL</button>
+      <button type="button" class="log-filter" data-kind="subagent">SUBAGENT</button>
+    </div>
+    <div class="drawer-log" id="drawer-log"></div>
+  </aside>
+
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;
