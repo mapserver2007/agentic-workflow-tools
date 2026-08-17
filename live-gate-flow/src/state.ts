@@ -1,14 +1,22 @@
 import * as vscode from 'vscode';
-import type { ExtensionStatePayload, SessionFollowMode, SessionListItem } from './types';
+import type { CampaignListItem, ExtensionStatePayload, SessionFollowMode } from './types';
 import {
   buildOrchestratorStep1Snapshot,
   detectOrchestratorProgress,
 } from './detect';
 import { buildCatalogs } from './catalogs';
 import { FlowLogStore } from './flowLog';
-import { inferOrchestratorFromTurns, listSessions, resolveCampaignSlug } from './sessions';
+import {
+  bootstrapSessionId,
+  isBootstrapSlug,
+  listCampaigns,
+  makeBootstrapSlug,
+  resolveCampaignSlugForFollow,
+} from './campaigns';
+import { inferOrchestratorFromTurns, resolveCampaignSlug } from './sessions';
 
-const WORKSPACE_STATE_KEY = 'workflowProgress.selectedSessionId';
+const SELECTED_CAMPAIGN_KEY = 'workflowProgress.selectedCampaignSlug';
+const OLD_SESSION_KEY = 'workflowProgress.selectedSessionId';
 const FOLLOW_MODE_KEY = 'workflowProgress.sessionFollowMode';
 
 function emptyMeta() {
@@ -32,17 +40,39 @@ function parseFollowMode(raw: unknown): SessionFollowMode {
 export class GateStateStore {
   private payload: ExtensionStatePayload | null = null;
   private listeners = new Set<(p: ExtensionStatePayload) => void>();
-  private selectedSessionId: string | null = null;
+  private selectedCampaignSlug: string | null = null;
+  private primarySessionId: string | null = null;
   private followMode: SessionFollowMode = 'follow';
   private readonly flowLog: FlowLogStore;
 
   constructor(private readonly context?: vscode.ExtensionContext) {
-    this.selectedSessionId =
-      context?.workspaceState.get<string | null>(WORKSPACE_STATE_KEY) ?? null;
     this.followMode = parseFollowMode(
       context?.workspaceState.get<string>(FOLLOW_MODE_KEY),
     );
-    this.flowLog = new FlowLogStore(context?.storageUri);
+    this.flowLog = new FlowLogStore(context?.storageUri, context?.workspaceState);
+    void this.migrateSelectedKey();
+  }
+
+  /** One-shot: old selectedSessionId → selectedCampaignSlug. */
+  private async migrateSelectedKey(): Promise<void> {
+    const existing = this.context?.workspaceState.get<string | null>(SELECTED_CAMPAIGN_KEY);
+    if (existing) {
+      this.selectedCampaignSlug = existing;
+      return;
+    }
+    const oldSession = this.context?.workspaceState.get<string | null>(OLD_SESSION_KEY);
+    if (!oldSession) {
+      this.selectedCampaignSlug =
+        this.context?.workspaceState.get<string | null>(SELECTED_CAMPAIGN_KEY) ?? null;
+      return;
+    }
+    const slug =
+      (await resolveCampaignSlugForFollow(oldSession)) ||
+      (await resolveCampaignSlug(oldSession)) ||
+      makeBootstrapSlug(oldSession);
+    this.selectedCampaignSlug = slug;
+    await this.context?.workspaceState.update(SELECTED_CAMPAIGN_KEY, slug);
+    await this.context?.workspaceState.update(OLD_SESSION_KEY, undefined);
   }
 
   getFlowLog(): FlowLogStore {
@@ -53,8 +83,13 @@ export class GateStateStore {
     return this.payload;
   }
 
+  getSelectedCampaignSlug(): string | null {
+    return this.selectedCampaignSlug;
+  }
+
+  /** Primary session for transcript bind / gate log (null when none). */
   getSelectedSessionId(): string | null {
-    return this.selectedSessionId;
+    return this.primarySessionId;
   }
 
   getFollowMode(): SessionFollowMode {
@@ -72,12 +107,13 @@ export class GateStateStore {
 
   private emit(p: ExtensionStatePayload): void {
     this.payload = { ...p, followMode: this.followMode };
+    this.primarySessionId = p.meta.sessionId ?? this.primarySessionId;
     for (const l of this.listeners) l(this.payload);
   }
 
-  private async persistSessionId(sessionId: string | null): Promise<void> {
-    this.selectedSessionId = sessionId;
-    await this.context?.workspaceState.update(WORKSPACE_STATE_KEY, sessionId);
+  private async persistCampaignSlug(slug: string | null): Promise<void> {
+    this.selectedCampaignSlug = slug;
+    await this.context?.workspaceState.update(SELECTED_CAMPAIGN_KEY, slug);
   }
 
   private async persistFollowMode(mode: SessionFollowMode): Promise<void> {
@@ -85,17 +121,18 @@ export class GateStateStore {
     await this.context?.workspaceState.update(FOLLOW_MODE_KEY, mode);
   }
 
-  /** Clear selection if saved id is missing from `.cursor/.session` (no auto-pick). */
-  private async resolveSelection(sessions: SessionListItem[]): Promise<void> {
+  /** Clear selection if saved slug is missing from current campaign list. */
+  private async resolveSelection(campaigns: CampaignListItem[]): Promise<void> {
     if (
-      this.selectedSessionId &&
-      !sessions.some((s) => s.id === this.selectedSessionId)
+      this.selectedCampaignSlug &&
+      !campaigns.some((c) => c.slug === this.selectedCampaignSlug)
     ) {
-      await this.persistSessionId(null);
+      await this.persistCampaignSlug(null);
+      this.primarySessionId = null;
     }
   }
 
-  private emptyState(sessions: SessionListItem[]): ExtensionStatePayload {
+  private emptyState(campaigns: CampaignListItem[]): ExtensionStatePayload {
     return {
       workflowId: null,
       gateStates: {},
@@ -105,8 +142,8 @@ export class GateStateStore {
       detailEvents: [],
       meta: emptyMeta(),
       catalogs: buildCatalogs(),
-      sessions,
-      selectedSessionId: this.selectedSessionId,
+      campaigns,
+      selectedCampaignSlug: this.selectedCampaignSlug,
       followMode: this.followMode,
     };
   }
@@ -116,23 +153,30 @@ export class GateStateStore {
   }
 
   /** Read path: latest flow-log line only. No detect fallback. */
-  private async restoreFromLog(sessions: SessionListItem[]): Promise<ExtensionStatePayload> {
-    const sessionId = this.selectedSessionId;
-    if (!sessionId) {
-      return this.emptyState(sessions);
+  private async restoreFromLog(campaigns: CampaignListItem[]): Promise<ExtensionStatePayload> {
+    const slug = this.selectedCampaignSlug;
+    if (!slug) {
+      return this.emptyState(campaigns);
     }
 
-    const entries = await this.flowLog.readEntries(sessionId);
+    const entries = await this.flowLog.readEntries(slug);
     const latest = entries.length ? entries[entries.length - 1] : null;
     if (!latest) {
+      const bootId = bootstrapSessionId(slug);
       return this.withFollowMode({
-        ...this.emptyState(sessions),
-        selectedSessionId: sessionId,
+        ...this.emptyState(campaigns),
+        selectedCampaignSlug: slug,
         meta: {
           ...emptyMeta(),
-          sessionId,
-          sessionLabel:
-            sessionId.length <= 12 ? sessionId : `${sessionId.slice(0, 8)}…`,
+          campaign: isBootstrapSlug(slug) ? '—' : slug,
+          sessionId: bootId || undefined,
+          sessionLabel: bootId
+            ? bootId.length <= 12
+              ? bootId
+              : `${bootId.slice(0, 8)}…`
+            : slug.length <= 24
+              ? slug
+              : `${slug.slice(0, 20)}…`,
           aiProcessing: 'flow log なし — skill-kit 成果物の更新を待機中…',
         },
       });
@@ -142,61 +186,64 @@ export class GateStateStore {
       latest,
       entries,
       buildCatalogs(),
-      sessions,
-      sessionId,
+      campaigns,
+      slug,
     );
+    this.primarySessionId = restored.meta.sessionId ?? null;
     return this.withFollowMode(restored);
   }
 
-  /** Run detect for selected session, append if changed, then restore (Refresh / post-detect). */
-  private async detectThenRestore(sessions: SessionListItem[]): Promise<ExtensionStatePayload> {
-    const sessionId = this.selectedSessionId;
-    if (!sessionId) {
-      return this.emptyState(sessions);
+  /** Run detect for selected campaign, append if changed, then restore. */
+  private async detectThenRestore(campaigns: CampaignListItem[]): Promise<ExtensionStatePayload> {
+    const slug = this.selectedCampaignSlug;
+    if (!slug) {
+      return this.emptyState(campaigns);
     }
 
-    const campaignSlug = await resolveCampaignSlug(sessionId);
-    let core = campaignSlug
-      ? await detectOrchestratorProgress(sessionId, campaignSlug)
+    let core = !isBootstrapSlug(slug)
+      ? await detectOrchestratorProgress(slug)
       : null;
 
-    // No sticky bootstrap: re-detect whenever slug resolves; otherwise bootstrap from
-    // turns regardless of existing flow-log (artifacts appearing flip to detect above).
     if (!core) {
-      const turns = await inferOrchestratorFromTurns(sessionId);
-      if (turns.matched) {
-        core = await buildOrchestratorStep1Snapshot(sessionId, turns.hint);
+      const bootId = bootstrapSessionId(slug);
+      if (bootId) {
+        const turns = await inferOrchestratorFromTurns(bootId);
+        if (turns.matched) {
+          core = await buildOrchestratorStep1Snapshot(bootId, turns.hint);
+        }
       }
     }
 
     if (core) {
       const payload: ExtensionStatePayload = this.withFollowMode({
         ...core,
-        sessions,
-        selectedSessionId: sessionId,
+        campaigns,
+        selectedCampaignSlug: slug,
         followMode: this.followMode,
       });
+      this.primarySessionId = payload.meta.sessionId ?? this.primarySessionId;
       try {
-        await this.flowLog.appendIfChanged(sessionId, payload, 'detect');
+        await this.flowLog.appendIfChanged(slug, payload, 'detect');
       } catch {
         /* ignore log write failures */
       }
     }
 
-    return this.restoreFromLog(sessions);
+    return this.restoreFromLog(campaigns);
   }
 
   /** Startup / panel open: restore from log when selected, else empty. */
   async hydrate(): Promise<ExtensionStatePayload> {
-    const sessions = await listSessions();
-    await this.resolveSelection(sessions);
-    const next = await this.restoreFromLog(sessions);
+    await this.migrateSelectedKey();
+    const campaigns = await listCampaigns();
+    await this.resolveSelection(campaigns);
+    const next = await this.restoreFromLog(campaigns);
     this.emit(next);
     return next;
   }
 
   /**
-   * Switch to Follow mode (Pin 解除). Does not guess another session —
+   * Switch to Follow mode (Pin 解除). Does not guess another campaign —
    * waits for the next prompt event to follow.
    */
   async setFollowMode(mode: SessionFollowMode): Promise<ExtensionStatePayload> {
@@ -204,80 +251,92 @@ export class GateStateStore {
     if (this.payload) {
       const next = this.withFollowMode({
         ...this.payload,
-        sessions: this.payload.sessions,
+        campaigns: this.payload.campaigns,
       });
       this.emit(next);
       return next;
     }
-    const sessions = await listSessions();
-    const next = await this.restoreFromLog(sessions);
+    const campaigns = await listCampaigns();
+    const next = await this.restoreFromLog(campaigns);
     this.emit(next);
     return next;
   }
 
   /**
-   * Follow path: auto-select session on prompt + Refresh-equivalent detectThenRestore.
-   * No-op when not in follow mode. Same session → detect only (no switch).
+   * Follow path: resolve session → campaign, then detectThenRestore.
+   * No-op when not in follow mode. Same campaign → detect only.
    */
-  async followSession(sessionId: string): Promise<ExtensionStatePayload> {
+  async followCampaign(campaignSlug: string): Promise<ExtensionStatePayload> {
     if (this.followMode !== 'follow') {
-      return this.payload ?? this.emptyState(await listSessions());
+      return this.payload ?? this.emptyState(await listCampaigns());
     }
 
-    if (sessionId === this.selectedSessionId) {
-      const sessions = await listSessions();
-      const next = await this.detectThenRestore(sessions);
+    if (campaignSlug === this.selectedCampaignSlug) {
+      const campaigns = await listCampaigns();
+      const next = await this.detectThenRestore(campaigns);
       this.emit(next);
       return next;
     }
 
-    await this.persistSessionId(sessionId);
-    const sessions = await listSessions();
-    const next = await this.detectThenRestore(sessions);
+    await this.persistCampaignSlug(campaignSlug);
+    const campaigns = await listCampaigns();
+    const next = await this.detectThenRestore(campaigns);
     this.emit(next);
     return next;
   }
 
   /**
-   * Manual session selection = Pin + detectThenRestore（選んだら最新）.
+   * Progress prompt on a session → resolve campaign and follow.
+   * Kept for watcher compatibility.
    */
-  async setSelectedSession(sessionId: string | null): Promise<ExtensionStatePayload> {
+  async followSession(sessionId: string): Promise<ExtensionStatePayload> {
+    const slug =
+      (await resolveCampaignSlugForFollow(sessionId)) || makeBootstrapSlug(sessionId);
+    return this.followCampaign(slug);
+  }
+
+  /**
+   * Manual campaign selection = Pin + detectThenRestore.
+   */
+  async setSelectedCampaign(campaignSlug: string | null): Promise<ExtensionStatePayload> {
     await this.persistFollowMode('pin');
-    await this.persistSessionId(sessionId);
-    const sessions = await listSessions();
-    const next = await this.detectThenRestore(sessions);
+    await this.persistCampaignSlug(campaignSlug);
+    if (!campaignSlug) this.primarySessionId = null;
+    const campaigns = await listCampaigns();
+    const next = await this.detectThenRestore(campaigns);
     this.emit(next);
     return next;
   }
 
-  /** Re-detect from workspace artifacts, then restore (includes gateActors backfill). */
+  /** Re-detect from workspace artifacts, then restore. */
   async refresh(): Promise<ExtensionStatePayload> {
-    const sessions = await listSessions();
-    await this.resolveSelection(sessions);
-    const next = await this.detectThenRestore(sessions);
+    const campaigns = await listCampaigns();
+    await this.resolveSelection(campaigns);
+    const next = await this.detectThenRestore(campaigns);
     this.emit(next);
     return next;
   }
 
   /**
-   * Write path (watcher only): session-scoped orchestrator detect → appendIfChanged → emit from log.
-   * Unselected → no-op. No sticky bootstrap: artifacts resolve slug and re-detect; turns-only → Step ① tip=ga.
+   * Write path (watcher only): campaign-scoped detect → appendIfChanged → emit from log.
+   * Unselected → no-op.
    */
   async detectAndAppend(): Promise<void> {
-    if (!this.selectedSessionId) return;
+    if (!this.selectedCampaignSlug) return;
 
-    const sessions = await listSessions();
-    await this.resolveSelection(sessions);
-    const next = await this.detectThenRestore(sessions);
+    const campaigns = await listCampaigns();
+    await this.resolveSelection(campaigns);
+    const next = await this.detectThenRestore(campaigns);
     this.emit(next);
   }
 
   /** Clear selection and return to Follow mode. */
   async reset(): Promise<ExtensionStatePayload> {
-    await this.persistSessionId(null);
+    await this.persistCampaignSlug(null);
+    this.primarySessionId = null;
     await this.persistFollowMode('follow');
-    const sessions = await listSessions();
-    const next = this.emptyState(sessions);
+    const campaigns = await listCampaigns();
+    const next = this.emptyState(campaigns);
     this.emit(next);
     return next;
   }

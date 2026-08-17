@@ -30,9 +30,9 @@ export class LiveGatePanel {
         } else if (msg.type === 'refresh') {
           const payload = await this.store.refresh();
           this.post({ type: 'state', payload });
-        } else if (msg.type === 'selectSession') {
+        } else if (msg.type === 'selectCampaign') {
           this.openGateId = null;
-          const payload = await this.store.setSelectedSession(msg.sessionId);
+          const payload = await this.store.setSelectedCampaign(msg.campaignSlug);
           this.post({ type: 'state', payload });
         } else if (msg.type === 'followActive') {
           const payload = await this.store.setFollowMode('follow');
@@ -57,8 +57,9 @@ export class LiveGatePanel {
   /** Build and push the per-gate event log (drawer content). */
   private async postGateLog(gateId: string): Promise<void> {
     const payload = this.store.get();
+    const slug = this.store.getSelectedCampaignSlug();
     const sessionId = this.store.getSelectedSessionId();
-    const entries = sessionId ? await this.store.getFlowLog().readEntries(sessionId) : [];
+    const entries = slug ? await this.store.getFlowLog().readEntries(slug) : [];
     const log = await buildGateLog(gateId, sessionId, entries, payload);
     this.post({ type: 'gateLog', payload: log });
   }
@@ -116,9 +117,9 @@ export class LiveGatePanel {
     <h1><strong>AGENTIC WORKFLOW LIVE GATE FLOW</strong></h1>
 
     <div class="session-row">
-      <label class="session-label" for="session-select">Session</label>
-      <select class="session-select" id="session-select" aria-label="セッションを選択">
-        <option value="">— セッションを選択 —</option>
+      <label class="session-label" for="campaign-select">Campaign</label>
+      <select class="session-select" id="campaign-select" aria-label="キャンペーンを選択">
+        <option value="">— キャンペーンを選択 —</option>
       </select>
       <span class="badge badge-follow" id="b-follow-mode">Follow</span>
       <button class="btn" id="btn-follow" type="button" hidden>Follow</button>
@@ -174,7 +175,7 @@ export class LiveGatePanel {
           <circle id="flow-frontier-dot" class="flow-frontier-dot" r="5" cx="0" cy="0" style="opacity:0"/>
         </svg>
         <div class="chain-empty" id="chain-empty">
-          ワークフロー未検出 — セッションを選択し、flow log / reports・artifacts の更新を待機しています
+          ワークフロー未検出 — キャンペーンを選択し、flow log / reports・artifacts の更新を待機しています
         </div>
       </div>
       <div class="chain-hint">ゲートをクリックすると、証跡（GATE）と観測イベントを時系列表示します（右側／重なる場合は左側）。</div>

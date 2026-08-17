@@ -1,37 +1,81 @@
 /** Map shell / workflow-gate commands to gate ids (shared by transcripts + detailEvents). */
 
+/**
+ * Strip single/double-quoted spans so mentions inside args/heredocs do not match.
+ * Then split on shell separators and require the segment's leading token to be the script.
+ */
+function findScriptInvocation(
+  cmd: string,
+): { kind: 'workflow' | 'quality'; sub: string } | null {
+  const unquoted = cmd.replace(/'[^']*'|"[^"]*"/g, (m) => ' '.repeat(m.length));
+  const segments = unquoted.split(/\s*(?:&&|\|\||[;|])\s*/);
+  for (const seg of segments) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) continue;
+    const lead = tokens[0];
+    const sub = tokens[1];
+    if (/workflow-gate\.sh$/.test(lead)) {
+      return { kind: 'workflow', sub };
+    }
+    if (/(?:^|\/)(?:bin\/)?quality-gate(?:\.sh)?$/.test(lead) || /quality-gate(?:\.sh)?$/.test(lead)) {
+      return { kind: 'quality', sub };
+    }
+  }
+  return null;
+}
+
 export function gatesForCommand(cmd: string): string[] {
-  const c = cmd.replace(/\s+/g, ' ');
-  if (/workflow-gate\.sh\s+session-start\b/.test(c)) return ['pre-arch', 'pre-warn'];
-  if (/workflow-gate\.sh\s+step2-report\b/.test(c)) return ['g2r'];
-  if (/workflow-gate\.sh\s+step1\b/.test(c)) return ['s1-env'];
-  if (/workflow-gate\.sh\s+step2\b/.test(c)) return ['g2'];
-  if (/workflow-gate\.sh\s+step3\b/.test(c)) return ['rec3'];
-  if (/workflow-gate\.sh\s+step4\b/.test(c)) return ['g4e', 'g4r', 'rec4'];
-  if (/workflow-gate\.sh\s+step5\b/.test(c)) return ['g5'];
-  if (/workflow-gate\.sh\s+step6\b/.test(c)) return ['g6'];
-  if (/workflow-gate\.sh\s+archive\b/.test(c)) return ['garch'];
-  if (/workflow-gate\.sh\s+adr\b/.test(c)) return ['adr', 'adr3'];
-  if (/quality-gate(?:\.sh)?\s+verify\b/.test(c) || /bin\/quality-gate\s+verify\b/.test(c)) {
-    return ['g4v', 'post'];
+  const inv = findScriptInvocation(cmd);
+  if (!inv) return [];
+  if (inv.kind === 'workflow') {
+    switch (inv.sub) {
+      case 'session-start':
+        return ['pre-arch', 'pre-warn'];
+      case 'step2-report':
+        return ['g2r'];
+      case 'step1':
+        return ['s1-env'];
+      case 'step2':
+        return ['g2'];
+      case 'step3':
+        return ['rec3'];
+      case 'step4':
+        return ['g4e', 'g4r', 'rec4'];
+      case 'step5':
+        return ['g5'];
+      case 'step6':
+        return ['g6'];
+      case 'archive':
+        return ['garch'];
+      case 'adr':
+        return ['adr', 'adr3'];
+      default:
+        return [];
+    }
   }
-  if (/quality-gate(?:\.sh)?\s+gen\b/.test(c) || /bin\/quality-gate\s+gen\b/.test(c)) {
-    return ['ggen'];
-  }
+  if (inv.sub === 'verify') return ['g4v', 'post'];
+  if (inv.sub === 'gen') return ['ggen'];
   return [];
 }
 
 export function shortCommand(cmd: string): string {
-  const m =
-    /workflow-gate\.sh\s+(\S+)/.exec(cmd) ||
-    /quality-gate(?:\.sh)?\s+(\S+)/.exec(cmd) ||
-    /bin\/quality-gate\s+(\S+)/.exec(cmd);
+  const inv = findScriptInvocation(cmd);
+  if (inv?.kind === 'workflow') return `workflow-gate.sh ${inv.sub}`;
+  if (inv?.kind === 'quality') return `quality-gate ${inv.sub}`;
+  // Fallback display for non-script shells.
   if (/workflow-gate\.sh/.test(cmd)) {
+    const m = /workflow-gate\.sh\s+(\S+)/.exec(cmd);
     return m ? `workflow-gate.sh ${m[1]}` : 'workflow-gate.sh';
   }
   if (/quality-gate/.test(cmd)) {
+    const m = /quality-gate(?:\.sh)?\s+(\S+)/.exec(cmd) || /bin\/quality-gate\s+(\S+)/.exec(cmd);
     return m ? `quality-gate ${m[1]}` : 'quality-gate';
   }
   const trimmed = cmd.trim();
   return trimmed.length > 80 ? `${trimmed.slice(0, 77)}…` : trimmed;
+}
+
+/** Shared with shellCommandKey — leading-token script match only. */
+export function scriptSubcommand(cmd: string): { kind: 'workflow' | 'quality'; sub: string } | null {
+  return findScriptInvocation(cmd);
 }

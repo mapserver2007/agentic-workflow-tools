@@ -23,21 +23,26 @@ function formatView(payload: ExtensionStatePayload): {
     : { done: 0, progress: 0, skip: 0, total: 0 };
   const counts = `DONE ${ex.done}/${ex.total}`;
   const detail = meta.gate || meta.phase || '—';
-  const sessionPrefix = meta.sessionLabel ? `[${meta.sessionLabel}] ` : '';
+  const sessionPrefix = meta.campaign && meta.campaign !== '—'
+    ? `[${meta.campaign.length > 28 ? `${meta.campaign.slice(0, 24)}…` : meta.campaign}] `
+    : meta.sessionLabel
+      ? `[${meta.sessionLabel}] `
+      : '';
   const text = `${sessionPrefix}AI-Workflow ${counts} - ${detail}`;
   const breakdown = `実行: DONE ${ex.done} / PROGRESS ${ex.progress} / SKIP ${ex.skip}`;
+  const primaryNote = meta.sessionId ? `\nprimary: ${meta.sessionId}` : '';
 
   if (meta.waitForUser) {
     return {
       text,
-      tooltip: `${meta.nextAction ?? `${meta.phase} — ${meta.gate}`}\n${breakdown}\nクリックで Live Gate Flow を開く`,
+      tooltip: `${meta.nextAction ?? `${meta.phase} — ${meta.gate}`}\n${breakdown}${primaryNote}\nクリックで Live Gate Flow を開く`,
       backgroundColor: new vscode.ThemeColor('statusBarItem.warningBackground'),
     };
   }
 
   const tooltip = meta.aiProcessing
-    ? `${meta.aiProcessing}\n${breakdown}\nクリックで Live Gate Flow を開く`
-    : `${meta.phase} — ${meta.skill}\n${breakdown}\nクリックで Live Gate Flow を開く`;
+    ? `${meta.aiProcessing}\n${breakdown}${primaryNote}\nクリックで Live Gate Flow を開く`
+    : `${meta.phase} — ${meta.skill}\n${breakdown}${primaryNote}\nクリックで Live Gate Flow を開く`;
 
   return { text, tooltip };
 }

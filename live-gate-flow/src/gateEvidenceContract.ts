@@ -5,6 +5,7 @@
  */
 
 import type { WorkflowId } from './types';
+import { scriptSubcommand } from './gateCommandMap';
 
 /** Shell / workflow-gate / quality-gate command family. */
 export type ShellCommandKey =
@@ -338,10 +339,50 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
     requireCount: 1,
   },
   g4v: {
-    class: 'shellBanner',
-    command: 'verify',
-    exitZeroPass: true,
-    failBanner: 'FAIL: bin/quality-gate verify',
+    class: 'anyOf',
+    rules: [
+      {
+        class: 'shellBanner',
+        command: 'verify',
+        exitZeroPass: true,
+        failBanner: 'FAIL: bin/quality-gate verify',
+      },
+      {
+        class: 'shellBanner',
+        command: 'step4',
+        passBanner: '=== quality-gate verify ===',
+        failBanner: 'FAIL: bin/quality-gate verify',
+      },
+      {
+        class: 'anyOf',
+        rules: [
+          {
+            class: 'artifactFm',
+            suffix: 'step4.md',
+            requireStatus: 'complete',
+            requireEq: {
+              'gate_results.G-BUILD': 'PASS',
+              'gate_results.G-LINT': 'PASS',
+              'gate_results.G-TEST': 'PASS',
+            },
+            requireOneOf: {
+              'gate_results.G-GEN': ['PASS', 'SKIP'],
+            },
+          },
+          {
+            class: 'artifactFm',
+            suffix: 'step4.md',
+            requireStatus: 'complete',
+            requireEq: {
+              'gate_results.build': '0',
+              'gate_results.lint': '0',
+              'gate_results.test': '0',
+              'gate_results.gen': '0',
+            },
+          },
+        ],
+      },
+    ],
   },
   g4r: {
     class: 'reportChecks',
@@ -471,24 +512,26 @@ export function evidenceRuleFor(
   return evidenceRulesFor(workflowId)[gateId];
 }
 
-/** Map a shell command string to a ShellCommandKey (mirrors gateCommandMap). */
+/** Map a shell command string to a ShellCommandKey (leading-token script only). */
 export function shellCommandKey(cmd: string): ShellCommandKey | null {
-  const c = cmd.replace(/\s+/g, ' ');
-  if (/workflow-gate\.sh\s+session-start\b/.test(c)) return 'session-start';
-  if (/workflow-gate\.sh\s+step2-report\b/.test(c)) return 'step2-report';
-  if (/workflow-gate\.sh\s+step1\b/.test(c)) return 'step1';
-  if (/workflow-gate\.sh\s+step2\b/.test(c)) return 'step2';
-  if (/workflow-gate\.sh\s+step3\b/.test(c)) return 'step3';
-  if (/workflow-gate\.sh\s+step4\b/.test(c)) return 'step4';
-  if (/workflow-gate\.sh\s+step5\b/.test(c)) return 'step5';
-  if (/workflow-gate\.sh\s+step6\b/.test(c)) return 'step6';
-  if (/workflow-gate\.sh\s+archive\b/.test(c)) return 'archive';
-  if (/workflow-gate\.sh\s+adr\b/.test(c)) return 'adr';
-  if (/quality-gate(?:\.sh)?\s+verify\b/.test(c) || /bin\/quality-gate\s+verify\b/.test(c)) {
-    return 'verify';
+  const inv = scriptSubcommand(cmd);
+  if (!inv) return null;
+  if (inv.kind === 'workflow') {
+    const allowed: ShellCommandKey[] = [
+      'session-start',
+      'step2-report',
+      'step1',
+      'step2',
+      'step3',
+      'step4',
+      'step5',
+      'step6',
+      'archive',
+      'adr',
+    ];
+    return (allowed as string[]).includes(inv.sub) ? (inv.sub as ShellCommandKey) : null;
   }
-  if (/quality-gate(?:\.sh)?\s+gen\b/.test(c) || /bin\/quality-gate\s+gen\b/.test(c)) {
-    return 'gen';
-  }
+  if (inv.sub === 'verify') return 'verify';
+  if (inv.sub === 'gen') return 'gen';
   return null;
 }

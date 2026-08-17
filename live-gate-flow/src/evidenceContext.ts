@@ -17,7 +17,10 @@ import {
   type ProgressEvidence,
 } from './progressLog';
 import { isSubagentSuccessStop } from './subagentAttribution';
+import { parseFrontMatter } from './frontMatter';
 import type { WorkflowId } from './types';
+
+export { parseFrontMatter } from './frontMatter';
 
 export interface PathConfig {
   reportsGlob: string;
@@ -99,38 +102,6 @@ async function statMtimeMs(uri: vscode.Uri): Promise<number> {
   } catch {
     return 0;
   }
-}
-
-/** Parse YAML-ish front matter (nested indent → dotted keys). Shared with detect. */
-export function parseFrontMatter(text: string): Record<string, string> {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
-  if (!m) return {};
-  const out: Record<string, string> = {};
-  let nestedParent: string | null = null;
-  for (const raw of m[1].split(/\r?\n/)) {
-    if (!raw.trim()) continue;
-    // Nested keys under a block mapping (e.g. implementation_approval.status).
-    const nested = /^[ \t]+([A-Za-z0-9_]+):\s*(.*)$/.exec(raw);
-    if (nested && nestedParent) {
-      const key = nested[1];
-      const val = nested[2].replace(/^["']|["']$/g, '').trim();
-      out[`${nestedParent}.${key}`] = val;
-      continue;
-    }
-    // Top-level only — indented lines must not overwrite flat keys like `status`.
-    if (/^[ \t]/.test(raw)) continue;
-    const top = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(raw);
-    if (!top) continue;
-    const key = top[1];
-    const val = top[2].replace(/^["']|["']$/g, '').trim();
-    if (val === '' || val === '|' || val === '>') {
-      nestedParent = key;
-    } else {
-      nestedParent = null;
-      out[key] = val;
-    }
-  }
-  return out;
 }
 
 function isExactEnvelope(name: string): boolean {

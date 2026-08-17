@@ -51,7 +51,7 @@ export class SkillKitWatcher implements vscode.Disposable {
       this.disposables.push(watcher);
     }
 
-    // progress.jsonl → Follow Active path (prompt-triggered session switch).
+    // progress.jsonl → Follow Active path (prompt → campaign).
     const progressWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(root, `${paths.sessionDir}/*.progress.jsonl`),
     );

@@ -109,6 +109,7 @@ export interface GateActorInfo {
   rows: GateActorRow[];
 }
 
+/** Internal session row (not shown in dropdown; used for member discovery). */
 export interface SessionListItem {
   id: string;
   label: string;
@@ -119,6 +120,19 @@ export interface SessionListItem {
   lastActivityMs: number;
   /** false = progress/turns only (no `{id}.json` state file). */
   hasStateJson: boolean;
+}
+
+/** Dropdown item: one in-progress workflow (= one campaign / report). */
+export interface CampaignListItem {
+  /** report basename, or `__bootstrap__{sessionId}` for Step① before artifacts. */
+  slug: string;
+  /** UI label (usually slug; bootstrap uses `— Step① 調査中 —`). */
+  label: string;
+  reportPath?: string;
+  kind: 'report' | 'step1-pending' | 'step1-bootstrap';
+  lastActivityMs: number;
+  primarySessionId?: string;
+  memberSessionIds?: string[];
 }
 
 export interface ExtensionStatePayload {
@@ -138,8 +152,8 @@ export interface ExtensionStatePayload {
   detailEvents: StreamEvent[];
   meta: StateMeta;
   catalogs: Record<WorkflowId, WorkflowMeta>;
-  sessions: SessionListItem[];
-  selectedSessionId: string | null;
+  campaigns: CampaignListItem[];
+  selectedCampaignSlug: string | null;
   restoredFromLog?: boolean;
   /** Auto-follow prompt sessions (`follow`) or manual pin (`pin`). */
   followMode: SessionFollowMode;
@@ -149,9 +163,12 @@ export type FlowLogTrigger = 'detect' | 'select' | 'refresh';
 
 export interface FlowLogEntry {
   ts: string;
-  sessionId: string;
+  /** @deprecated Prefer campaignSlug; kept for migration / debug. */
+  sessionId?: string;
+  /** Campaign primary key for flow-logs/{campaignSlug}.jsonl */
+  campaignSlug: string;
+  primarySessionId?: string;
   workflowId: WorkflowId | null;
-  campaignSlug?: string;
   gateStates: Record<string, GateStatus>;
   gateExecution?: Record<string, GateExecutionStatus>;
   gateActors?: Record<string, GateActorInfo>;
@@ -184,7 +201,7 @@ export interface GateLogPayload {
    * `events` remains for header/metadata builders; do not drive the timeline from it.
    */
   events: GateLogEvent[];
-  /** Session the log was built for (null = nothing selected). */
+  /** Primary session the log was built for (null = nothing selected). */
   sessionId: string | null;
 }
 
@@ -196,7 +213,7 @@ export type HostToWebviewMessage =
 export type WebviewToHostMessage =
   | { type: 'ready' }
   | { type: 'refresh' }
-  | { type: 'selectSession'; sessionId: string | null }
+  | { type: 'selectCampaign'; campaignSlug: string | null }
   | { type: 'followActive' }
   | { type: 'openGateLog'; gateId: string }
   | { type: 'closeGateLog' };

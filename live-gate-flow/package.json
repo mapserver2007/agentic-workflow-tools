@@ -2,7 +2,7 @@
   "name": "live-gate-flow",
   "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress from per-session flow logs (orchestrator write path via file watcher).",
-  "version": "0.11.0",
+  "version": "0.13.1",
   "publisher": "ryuichi-tanaka",
   "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
@@ -33,11 +33,11 @@
       },
       {
         "command": "workflowProgress.reset",
-        "title": "AI Workflow: Clear Session Selection"
+        "title": "AI Workflow: Clear Campaign Selection"
       },
       {
         "command": "workflowProgress.followActive",
-        "title": "AI Workflow: Follow Active Session"
+        "title": "AI Workflow: Follow Active Campaign"
       },
       {
         "command": "workflowProgress.openFlowLogFolder",

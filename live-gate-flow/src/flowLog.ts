@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type {
+  CampaignListItem,
   ExtensionStatePayload,
   FlowLogEntry,
   FlowLogTrigger,
@@ -13,15 +14,23 @@ import { resolveGateExecution, type GateExecutionContext } from './gateExecution
 import { buildGateActorsMap, metaFromGate } from './gateActors';
 import { loadModelConfig } from './modelConfig';
 import { loadActorEvidence, type ActorEvidence } from './transcripts';
-import { loadDetailEvents } from './progressLog';
+import {
+  loadMergedDetailEvents,
+  loadMergedEvidenceContext,
+} from './campaignEvidence';
+import {
+  bootstrapSessionId,
+  discoverCampaignSessions,
+  isBootstrapSlug,
+  isValidCampaignSlug,
+} from './campaigns';
 import { loadEvidenceContext, type LoadedEvidence } from './evidenceContext';
-import { buildEvidenceEvents, mergeDetailEvents } from './evidenceRows';
 import { latchDoneExecution } from './latchDone';
 import { ORCH_CATALOG } from './catalogs';
 import type { EvidenceContext } from './gateEvidence';
 
 const MAX_LINES = 500;
-const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
+const MIGRATED_KEY_PREFIX = 'workflowProgress.flowLogMigrated:';
 
 function findGateDef(workflowId: WorkflowId | null, gateId: string) {
   if (workflowId !== 'orchestrator') return undefined;
@@ -71,20 +80,23 @@ function fingerprint(
   return JSON.stringify({ workflowId, gateStates, gateExecution, campaign });
 }
 
-/** Persist / restore per-session flow snapshots under ExtensionContext.storageUri. */
+/** Persist / restore per-campaign flow snapshots under ExtensionContext.storageUri. */
 export class FlowLogStore {
-  constructor(private readonly storageUri: vscode.Uri | undefined) {}
+  constructor(
+    private readonly storageUri: vscode.Uri | undefined,
+    private readonly workspaceState?: vscode.Memento,
+  ) {}
 
   private logsDir(): vscode.Uri | null {
     if (!this.storageUri) return null;
     return vscode.Uri.joinPath(this.storageUri, 'flow-logs');
   }
 
-  private logUri(sessionId: string): vscode.Uri | null {
-    if (!SESSION_ID_RE.test(sessionId)) return null;
+  private logUri(campaignSlug: string): vscode.Uri | null {
+    if (!isValidCampaignSlug(campaignSlug)) return null;
     const dir = this.logsDir();
     if (!dir) return null;
-    return vscode.Uri.joinPath(dir, `${sessionId}.jsonl`);
+    return vscode.Uri.joinPath(dir, `${campaignSlug}.jsonl`);
   }
 
   async ensureLogsDir(): Promise<vscode.Uri | null> {
@@ -98,8 +110,67 @@ export class FlowLogStore {
     return dir;
   }
 
-  async readEntries(sessionId: string): Promise<FlowLogEntry[]> {
-    const uri = this.logUri(sessionId);
+  private migratedKey(slug: string): string {
+    return `${MIGRATED_KEY_PREFIX}${slug}`;
+  }
+
+  /** One-shot: copy matching lines from old session-keyed logs into campaign log. */
+  private async migrateFromSessionLogs(campaignSlug: string): Promise<FlowLogEntry[]> {
+    if (isBootstrapSlug(campaignSlug)) return [];
+    if (this.workspaceState?.get<boolean>(this.migratedKey(campaignSlug))) return [];
+
+    const dir = this.logsDir();
+    if (!dir) return [];
+
+    let names: [string, vscode.FileType][];
+    try {
+      names = await vscode.workspace.fs.readDirectory(dir);
+    } catch {
+      return [];
+    }
+
+    const collected: FlowLogEntry[] = [];
+    for (const [name, typ] of names) {
+      if (typ !== vscode.FileType.File || !name.endsWith('.jsonl')) continue;
+      // Skip already-campaign files that match this slug / bootstrap.
+      if (name === `${campaignSlug}.jsonl`) continue;
+      const uri = vscode.Uri.joinPath(dir, name);
+      try {
+        const data = await vscode.workspace.fs.readFile(uri);
+        const text = Buffer.from(data).toString('utf8');
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const entry = JSON.parse(trimmed) as FlowLogEntry;
+            const entrySlug = entry.campaignSlug || entry.meta?.campaign || '';
+            if (entrySlug === campaignSlug) collected.push(entry);
+          } catch {
+            /* skip */
+          }
+        }
+      } catch {
+        /* skip unreadable */
+      }
+    }
+
+    collected.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+    await this.workspaceState?.update(this.migratedKey(campaignSlug), true);
+
+    if (!collected.length) return [];
+
+    const uri = this.logUri(campaignSlug);
+    if (!uri) return collected;
+    await this.ensureLogsDir();
+    const kept =
+      collected.length > MAX_LINES ? collected.slice(collected.length - MAX_LINES) : collected;
+    const body = kept.map((e) => JSON.stringify(e)).join('\n') + '\n';
+    await vscode.workspace.fs.writeFile(uri, Buffer.from(body, 'utf8'));
+    return kept;
+  }
+
+  async readEntries(campaignSlug: string): Promise<FlowLogEntry[]> {
+    const uri = this.logUri(campaignSlug);
     if (!uri) return [];
     try {
       const data = await vscode.workspace.fs.readFile(uri);
@@ -114,28 +185,29 @@ export class FlowLogStore {
           /* skip bad line */
         }
       }
-      return out;
+      if (out.length) return out;
     } catch {
-      return [];
+      /* missing */
     }
+    return this.migrateFromSessionLogs(campaignSlug);
   }
 
-  async readLatest(sessionId: string): Promise<FlowLogEntry | null> {
-    const entries = await this.readEntries(sessionId);
+  async readLatest(campaignSlug: string): Promise<FlowLogEntry | null> {
+    const entries = await this.readEntries(campaignSlug);
     return entries.length ? entries[entries.length - 1] : null;
   }
 
   async appendIfChanged(
-    sessionId: string,
+    campaignSlug: string,
     payload: ExtensionStatePayload,
     trigger: FlowLogTrigger,
   ): Promise<boolean> {
-    if (!sessionId) return false;
-    const uri = this.logUri(sessionId);
+    if (!campaignSlug) return false;
+    const uri = this.logUri(campaignSlug);
     if (!uri) return false;
 
-    const campaign = payload.meta.campaign || '';
-    const existing = await this.readEntries(sessionId);
+    const campaign = payload.meta.campaign || campaignSlug;
+    const existing = await this.readEntries(campaignSlug);
     const latchedExecution = latchDoneExecution(
       existing,
       payload.gateExecution ?? {},
@@ -163,11 +235,16 @@ export class FlowLogStore {
       if (prevFp === nextFp) return false;
     }
 
+    const primarySessionId =
+      nextPayload.meta.sessionId ||
+      (await discoverCampaignSessions(campaignSlug)).primarySessionId;
+
     const entry: FlowLogEntry = {
       ts: new Date().toISOString(),
-      sessionId,
+      sessionId: primarySessionId,
+      primarySessionId: primarySessionId || undefined,
       workflowId: nextPayload.workflowId,
-      campaignSlug: campaign !== '—' ? campaign : undefined,
+      campaignSlug: campaign !== '—' ? campaign : campaignSlug,
       gateStates: nextPayload.gateStates,
       gateExecution: nextPayload.gateExecution,
       gateActors: nextPayload.gateActors,
@@ -202,8 +279,8 @@ export class FlowLogStore {
     latest: FlowLogEntry,
     entries: FlowLogEntry[],
     catalogs: ExtensionStatePayload['catalogs'],
-    sessions: ExtensionStatePayload['sessions'],
-    selectedSessionId: string,
+    campaigns: CampaignListItem[],
+    selectedCampaignSlug: string,
   ): Promise<ExtensionStatePayload> {
     const stream = this.streamFromEntries(entries);
 
@@ -211,34 +288,56 @@ export class FlowLogStore {
     const wfId = latest.workflowId;
     const wfMeta = wfId ? catalogs[wfId] : null;
     const gates = wfMeta != null ? wfMeta.catalog.flatMap((p) => p.gates) : [];
-    const evidence = await loadActorEvidence(selectedSessionId, gates);
-    const gateActors =
-      wfMeta != null ? buildGateActorsMap(gates, modelConfig, evidence) : {};
 
-    const meta = enrichMetaFromGate(latest.meta as StateMeta, modelConfig, evidence);
+    const campaignRaw = latest.campaignSlug ?? latest.meta.campaign ?? selectedCampaignSlug;
+    const campaign = campaignRaw && campaignRaw !== '—' ? campaignRaw : selectedCampaignSlug;
 
-    const campaignRaw = latest.campaignSlug ?? latest.meta.campaign ?? '';
-    const campaign = campaignRaw && campaignRaw !== '—' ? campaignRaw : '';
+    let primarySessionId =
+      latest.primarySessionId ||
+      latest.sessionId ||
+      latest.meta.sessionId ||
+      bootstrapSessionId(selectedCampaignSlug) ||
+      undefined;
 
     let loaded: LoadedEvidence | null = null;
-    if (campaign && wfId) {
+    let index = await discoverCampaignSessions(campaign || selectedCampaignSlug);
+    if (!primarySessionId) primarySessionId = index.primarySessionId;
+
+    if (campaign && wfId && !isBootstrapSlug(campaign)) {
       try {
-        loaded = await loadEvidenceContext(selectedSessionId, campaign, wfId);
+        const merged = await loadMergedEvidenceContext(campaign, wfId);
+        loaded = merged.loaded;
+        index = merged.index;
+        primarySessionId = index.primarySessionId ?? primarySessionId;
+      } catch {
+        loaded = null;
+      }
+    } else if (primarySessionId && wfId) {
+      try {
+        loaded = await loadEvidenceContext(primarySessionId, '', wfId);
       } catch {
         loaded = null;
       }
     }
 
-    const progressEvents = await loadDetailEvents(
-      selectedSessionId,
-      meta.gate,
-      wfId ?? 'orchestrator',
-    );
-    const evidenceEvents =
-      loaded && wfMeta && wfId
-        ? buildEvidenceEvents(wfId, wfMeta, loaded.context)
-        : [];
-    const detailEvents = mergeDetailEvents(progressEvents, evidenceEvents);
+    const evidence = primarySessionId
+      ? await loadActorEvidence(primarySessionId, gates)
+      : undefined;
+    const gateActors =
+      wfMeta != null ? buildGateActorsMap(gates, modelConfig, evidence) : {};
+
+    const meta = enrichMetaFromGate(latest.meta as StateMeta, modelConfig, evidence);
+
+    let detailEvents: StreamEvent[] = [];
+    if (loaded && wfMeta && wfId) {
+      detailEvents = await loadMergedDetailEvents(
+        index,
+        meta.gate,
+        wfId,
+        loaded,
+        wfMeta,
+      );
+    }
 
     const rawExecution =
       latest.gateExecution ??
@@ -246,8 +345,7 @@ export class FlowLogStore {
         latest,
         stream,
         catalogs,
-        sessions,
-        selectedSessionId,
+        primarySessionId || '',
         loaded,
       );
     const gateExecution = latchDoneExecution(entries, rawExecution, campaignRaw || campaign);
@@ -259,10 +357,13 @@ export class FlowLogStore {
       gateActors,
       stream: stream.length ? stream : latest.stream,
       detailEvents,
-      meta,
+      meta: {
+        ...meta,
+        sessionId: primarySessionId || meta.sessionId,
+      },
       catalogs,
-      sessions,
-      selectedSessionId,
+      campaigns,
+      selectedCampaignSlug,
       restoredFromLog: true,
       followMode: 'follow',
     };
@@ -273,8 +374,7 @@ export class FlowLogStore {
     latest: FlowLogEntry,
     stream: StreamEvent[],
     catalogs: ExtensionStatePayload['catalogs'],
-    sessions: ExtensionStatePayload['sessions'],
-    sessionId: string,
+    primarySessionId: string,
     loaded: LoadedEvidence | null,
   ): Record<string, GateExecutionStatus> {
     if (!latest.workflowId) return {};
@@ -305,16 +405,10 @@ export class FlowLogStore {
       subagentRuns: evCtx.subagentRuns,
       campaignSlug,
       hasReport: loaded?.hasReport ?? (!!campaignSlug && campaignSlug !== ''),
-      hasTracker: loaded?.hasTracker ?? sessionsHasTracker(sessions, sessionId),
+      hasTracker: loaded?.hasTracker ?? false,
       progressGates: loaded?.progressGates,
     };
+    void primarySessionId;
     return resolveGateExecution(ctx);
   }
-}
-
-function sessionsHasTracker(
-  sessions: ExtensionStatePayload['sessions'],
-  sessionId: string,
-): boolean {
-  return sessions.some((s) => s.id === sessionId && s.hasTracker);
 }

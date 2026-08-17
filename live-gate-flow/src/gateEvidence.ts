@@ -330,6 +330,10 @@ function explainShellBanner(spec: ShellBannerSpec, ctx: EvidenceContext): Eviden
   let failRun: ShellRunEvidence | undefined;
   const notes: string[] = [];
 
+  // When passBanner/failBanner are the contract, prefer banner evidence over
+  // wrapper exit/status (e.g. step4 may exit≠0 after verify succeeded).
+  const bannerDriven = !!(spec.passBanner || spec.failBanner);
+
   for (const run of runs) {
     const out = run.outputTail ?? '';
     const exitNote =
@@ -348,13 +352,13 @@ function explainShellBanner(spec: ShellBannerSpec, ctx: EvidenceContext): Eviden
       notes.push(`FAIL codes=${hit.join(',')} (${exitNote})`);
       continue;
     }
-    if (typeof run.exitCode === 'number' && run.exitCode !== 0) {
+    if (!bannerDriven && typeof run.exitCode === 'number' && run.exitCode !== 0) {
       sawFail = true;
       failRun = failRun ?? run;
       notes.push(exitNote);
       continue;
     }
-    if (run.status === 'fail') {
+    if (!bannerDriven && run.status === 'fail') {
       sawFail = true;
       failRun = failRun ?? run;
       notes.push(`status=fail (${exitNote})`);
@@ -381,6 +385,14 @@ function explainShellBanner(spec: ShellBannerSpec, ctx: EvidenceContext): Eviden
       sawPass = true;
       passRun = passRun ?? run;
       notes.push(`${how} (${exitNote})`);
+    } else if (bannerDriven && typeof run.exitCode === 'number' && run.exitCode !== 0) {
+      sawFail = true;
+      failRun = failRun ?? run;
+      notes.push(exitNote);
+    } else if (bannerDriven && run.status === 'fail') {
+      sawFail = true;
+      failRun = failRun ?? run;
+      notes.push(`status=fail (${exitNote})`);
     } else {
       notes.push(`inconclusive (${exitNote})`);
     }
@@ -685,88 +697,88 @@ function sortPassFirst(traces: EvidenceTrace[]): EvidenceTrace[] {
   });
 }
 
-function combineVerdict(traces: EvidenceTrace[], mode: 'anyOf' | 'allOf'): EvidenceVerdict {
+type AtomResult = { verdict: EvidenceVerdict; traces: EvidenceTrace[] };
+
+/** Aggregate child verdicts only — never flatten descendant leaf traces into the decision. */
+function combineVerdicts(
+  verdicts: EvidenceVerdict[],
+  mode: 'anyOf' | 'allOf',
+): EvidenceVerdict {
   if (mode === 'anyOf') {
-    if (traces.some((t) => t.verdict === 'pass')) return 'pass';
-    if (traces.some((t) => t.verdict === 'fail')) return 'fail';
+    if (verdicts.some((v) => v === 'pass')) return 'pass';
+    if (verdicts.some((v) => v === 'fail')) return 'fail';
     return 'none';
   }
-  if (traces.some((t) => t.verdict === 'fail')) return 'fail';
-  if (traces.some((t) => t.verdict === 'none')) return 'none';
-  return traces.length ? 'pass' : 'none';
+  if (verdicts.some((v) => v === 'fail')) return 'fail';
+  if (verdicts.some((v) => v === 'none')) return 'none';
+  return verdicts.length ? 'pass' : 'none';
 }
 
-function explainAtom(rule: EvidenceRule, ctx: EvidenceContext): EvidenceTrace[] {
+function leafResult(trace: EvidenceTrace): AtomResult {
+  return { verdict: trace.verdict, traces: [trace] };
+}
+
+function evalAtom(rule: EvidenceRule, ctx: EvidenceContext): AtomResult {
+  if (rule.class === 'anyOf' || rule.class === 'allOf') {
+    const children = rule.rules.map((r) => evalAtom(r, ctx));
+    const verdict = combineVerdicts(
+      children.map((c) => c.verdict),
+      rule.class,
+    );
+    const summary: EvidenceTrace = {
+      verdict,
+      source: 'composite',
+      requirement: `${rule.class}(${rule.rules.length})`,
+      reason:
+        rule.class === 'anyOf'
+          ? verdict === 'pass'
+            ? `PASS — anyOf 採用枝あり`
+            : verdict === 'fail'
+              ? `FAIL — anyOf 失敗枝のみ`
+              : `未達 — anyOf 全枝未達`
+          : verdict === 'pass'
+            ? `PASS — allOf 全枝充足`
+            : verdict === 'fail'
+              ? `FAIL — allOf 失敗枝あり`
+              : `未達 — allOf 未達枝あり`,
+    };
+    return {
+      verdict,
+      traces: [summary, ...sortPassFirst(children.flatMap((c) => c.traces))],
+    };
+  }
+
   switch (rule.class) {
-    case 'anyOf': {
-      const child = rule.rules.flatMap((r) => explainAtom(r, ctx));
-      const ordered = sortPassFirst(child);
-      const verdict = combineVerdict(child, 'anyOf');
-      return [
-        {
-          verdict,
-          source: 'composite',
-          requirement: `anyOf(${rule.rules.length})`,
-          reason:
-            verdict === 'pass'
-              ? `PASS — anyOf 採用枝あり`
-              : verdict === 'fail'
-                ? `FAIL — anyOf 失敗枝のみ`
-                : `未達 — anyOf 全枝未達`,
-        },
-        ...ordered,
-      ];
-    }
-    case 'allOf': {
-      const child = rule.rules.flatMap((r) => explainAtom(r, ctx));
-      const ordered = sortPassFirst(child);
-      const verdict = combineVerdict(child, 'allOf');
-      return [
-        {
-          verdict,
-          source: 'composite',
-          requirement: `allOf(${rule.rules.length})`,
-          reason:
-            verdict === 'pass'
-              ? `PASS — allOf 全枝充足`
-              : verdict === 'fail'
-                ? `FAIL — allOf 失敗枝あり`
-                : `未達 — allOf 未達枝あり`,
-        },
-        ...ordered,
-      ];
-    }
     case 'shellBanner':
-      return [explainShellBanner(rule, ctx)];
+      return leafResult(explainShellBanner(rule, ctx));
     case 'artifactFm':
-      return [explainArtifactFm(rule, ctx)];
+      return leafResult(explainArtifactFm(rule, ctx));
     case 'trackerText':
-      return [explainTracker(rule, ctx)];
+      return leafResult(explainTracker(rule, ctx));
     case 'reportChecks':
-      return [explainReportChecks(rule, ctx)];
+      return leafResult(explainReportChecks(rule, ctx));
     case 'stopField':
-      return [explainStopField(rule, ctx)];
+      return leafResult(explainStopField(rule, ctx));
     case 'move':
-      return [explainMove(ctx)];
+      return leafResult(explainMove(ctx));
     case 'subagentRun':
-      return [explainSubagentRun(rule, ctx)];
+      return leafResult(explainSubagentRun(rule, ctx));
     case 'neverAuto':
-      return [explainNeverAuto()];
+      return leafResult(explainNeverAuto());
     default:
-      return [
-        {
-          verdict: 'none',
-          source: 'manual',
-          requirement: 'unknown',
-          reason: '未達 — 未知の契約クラス',
-        },
-      ];
+      return leafResult({
+        verdict: 'none',
+        source: 'manual',
+        requirement: 'unknown',
+        reason: '未達 — 未知の契約クラス',
+      });
   }
 }
 
 /**
  * Explain one gate's evidence contract with explicit traces (pass / fail / none).
  * Composite rules list a summary trace first, then child traces (pass branches first).
+ * Overall verdict comes from direct child verdicts only (not flattened descendant leaves).
  */
 export function explainGateEvidence(
   workflowId: WorkflowId,
@@ -787,10 +799,7 @@ export function explainGateEvidence(
       ],
     };
   }
-  const traces = explainAtom(rule, ctx);
-  // Leaf: single trace. Composite: summary is first; overall verdict from summary.
-  const verdict = traces[0]?.verdict ?? 'none';
-  return { verdict, traces };
+  return evalAtom(rule, ctx);
 }
 
 /** Evaluate one gate's evidence contract. */

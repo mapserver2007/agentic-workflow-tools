@@ -29,12 +29,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('workflowProgress.reset', async () => {
       const payload = await store.reset();
       LiveGatePanel.current?.pushState(payload);
-      vscode.window.setStatusBarMessage('AI Workflow: session selection cleared', 2000);
+      vscode.window.setStatusBarMessage('AI Workflow: campaign selection cleared', 2000);
     }),
     vscode.commands.registerCommand('workflowProgress.followActive', async () => {
       const payload = await store.setFollowMode('follow');
       LiveGatePanel.current?.pushState(payload);
-      vscode.window.setStatusBarMessage('AI Workflow: Follow Active Session', 2000);
+      vscode.window.setStatusBarMessage('AI Workflow: Follow Active Campaign', 2000);
     }),
     vscode.commands.registerCommand('workflowProgress.openFlowLogFolder', async () => {
       const dir = await store.getFlowLog().ensureLogsDir();
@@ -49,7 +49,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // Restore from flow log when a session is selected; else empty initial state
+  // Restore from flow log when a campaign is selected; else empty initial state
   void store.hydrate();
 }
 

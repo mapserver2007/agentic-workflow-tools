@@ -16,6 +16,11 @@ import {
 } from './progressLog';
 import { loadActorEvidence } from './transcripts';
 import { loadEvidenceContext, parseFrontMatter } from './evidenceContext';
+import {
+  loadMergedDetailEvents,
+  loadMergedEvidenceContext,
+} from './campaignEvidence';
+import { isBootstrapSlug } from './campaigns';
 import { buildEvidenceEvents, mergeDetailEvents } from './evidenceRows';
 import { isSubagentSuccessStop } from './subagentAttribution';
 import type {
@@ -114,7 +119,7 @@ function sessionLabelOf(sessionId: string): string {
 
 type DetectCore = Omit<
   ExtensionStatePayload,
-  'sessions' | 'selectedSessionId' | 'followMode'
+  'campaigns' | 'selectedCampaignSlug' | 'followMode'
 >;
 
 function findGateDef(metaWf: WorkflowMeta, gateId: string): GateDef | undefined {
@@ -369,7 +374,7 @@ function appendShellStreamEvents(
   shellRuns: ShellRunEvidence[],
   metaWf: WorkflowMeta,
   modelConfig: Awaited<ReturnType<typeof loadModelConfig>>,
-  evidence: Awaited<ReturnType<typeof loadActorEvidence>>,
+  evidence?: Awaited<ReturnType<typeof loadActorEvidence>>,
 ): void {
   for (const run of shellRuns) {
     if (!run.commandKey || !STREAM_SHELL_KEYS.has(run.commandKey)) continue;
@@ -396,10 +401,15 @@ function appendShellStreamEvents(
 async function detectOrchestrator(
   catalogs: Record<WorkflowId, WorkflowMeta>,
   _paths: PathConfig,
-  sessionId: string,
   campaignSlug: string,
+  hintSessionId?: string,
 ): Promise<DetectCore | null> {
-  const loaded = await loadEvidenceContext(sessionId, campaignSlug, 'orchestrator');
+  if (isBootstrapSlug(campaignSlug)) return null;
+
+  const { loaded, index } = await loadMergedEvidenceContext(campaignSlug, 'orchestrator', {
+    hintSessionId,
+  });
+  const sessionId = index.primarySessionId ?? hintSessionId ?? '';
   const hasReport = loaded.hasReport;
   if (!hasReport && !loaded.artifactBasenames.length) return null;
 
@@ -407,7 +417,7 @@ async function detectOrchestrator(
   const allGates = metaWf.catalog.flatMap((p) => p.gates);
   const [modelConfig, evidence] = await Promise.all([
     loadModelConfig(),
-    loadActorEvidence(sessionId, allGates),
+    sessionId ? loadActorEvidence(sessionId, allGates) : Promise.resolve(undefined),
   ]);
   const gateActors = buildGateActorsMap(allGates, modelConfig, evidence);
   const progressGates = loaded.progressGates;
@@ -445,7 +455,7 @@ async function detectOrchestrator(
     (n) => n.startsWith(`${campaignSlug}--`) && isExactStep2Envelope(n),
   );
   const hasG2ShellEvidence =
-    !!evidence.scriptRuns.g2 || progressGates.g2 === 'done' || progressGates.g2 === 'active';
+    !!evidence?.scriptRuns.g2 || progressGates.g2 === 'done' || progressGates.g2 === 'active';
   const po2Approved = loaded.po2Approved;
   const step1Acked = loaded.step1Acked;
 
@@ -509,7 +519,7 @@ async function detectOrchestrator(
 
   const report = loaded.reportUri;
   const campaign = campaignSlug;
-  const label = sessionLabelOf(sessionId);
+  const label = sessionId ? sessionLabelOf(sessionId) : campaignSlug;
   const trackerText = loaded.context.trackerText;
   const reportText = loaded.context.reportText;
   const hasArchivedReport = !!loaded.context.hasArchivedReport;
@@ -570,9 +580,13 @@ async function detectOrchestrator(
   }
   appendShellStreamEvents(stream, shellRuns, metaWf, modelConfig, evidence);
 
-  const progressEvents = await loadDetailEvents(sessionId, tipGate, 'orchestrator');
-  const evidenceEvents = buildEvidenceEvents('orchestrator', metaWf, loaded.context);
-  const detailEvents = mergeDetailEvents(progressEvents, evidenceEvents);
+  const detailEvents = await loadMergedDetailEvents(
+    index,
+    tipGate,
+    'orchestrator',
+    loaded,
+    metaWf,
+  );
 
   const coreBase: Omit<DetectCore, 'gateExecution'> = {
     workflowId: 'orchestrator',
@@ -604,7 +618,7 @@ async function detectOrchestrator(
       toolName: tipActor.toolName,
       modelRole: tipActor.agentRole ?? tipActor.toolRole,
       model: tipActor.agentModel ?? tipActor.toolName,
-      sessionId,
+      sessionId: sessionId || undefined,
       sessionLabel: label,
     },
     catalogs,
@@ -630,15 +644,15 @@ async function detectOrchestrator(
   });
 }
 
-/** Session-scoped orchestrator progress. Null when neither report nor campaign artifacts exist. */
+/** Campaign-scoped orchestrator progress (merged member evidence). */
 export async function detectOrchestratorProgress(
-  sessionId: string,
   campaignSlug: string,
+  hintSessionId?: string,
 ): Promise<DetectCore | null> {
-  if (!campaignSlug) return null;
+  if (!campaignSlug || isBootstrapSlug(campaignSlug)) return null;
   const catalogs = buildCatalogs();
   const paths = readPathConfig();
-  return detectOrchestrator(catalogs, paths, sessionId, campaignSlug);
+  return detectOrchestrator(catalogs, paths, campaignSlug, hintSessionId);
 }
 
 /** Build Step ① snapshot when turns.jsonl shows /workflow-orchestrator and artifacts are not ready yet. */

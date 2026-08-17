@@ -13,8 +13,8 @@
   let activeWfId = null;
   let gateOrder = [];
   let gateActors = {};
-  let selectedSessionId = null;
-  let sessionSelectBusy = false;
+  let selectedCampaignSlug = null;
+  let campaignSelectBusy = false;
   /** Gate whose log drawer is open (null = closed). */
   let openGateId = null;
   /** Fine-grained progress.jsonl events (drawer only; never from coarse stream). */
@@ -526,46 +526,46 @@
     requestAnimationFrame(() => updateFlowGraph(states, gateExec, meta));
   }
 
-  function renderSessionSelect(sessions, selectedId) {
-    const sel = document.getElementById('session-select');
+  function renderCampaignSelect(campaigns, selectedSlug) {
+    const sel = document.getElementById('campaign-select');
     if (!sel) return;
 
-    sessionSelectBusy = true;
+    campaignSelectBusy = true;
     sel.innerHTML = '';
 
-    if (!sessions?.length) {
+    if (!campaigns?.length) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = '— セッション未検出 —';
+      opt.textContent = '— キャンペーン未検出 —';
       sel.appendChild(opt);
       sel.disabled = true;
-      selectedSessionId = null;
-      sessionSelectBusy = false;
+      selectedCampaignSlug = null;
+      campaignSelectBusy = false;
       return;
     }
 
     sel.disabled = false;
 
-    // Placeholder: host selectedSessionId === null means initial/empty state.
-    // Do NOT auto-pick sessions[0] — that re-creates the old "always progressing" UX.
+    // Placeholder: host selectedCampaignSlug === null means initial/empty state.
+    // Do NOT auto-pick campaigns[0] — that re-creates the old "always progressing" UX.
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = '— セッションを選択 —';
+    placeholder.textContent = '— キャンペーンを選択 —';
     sel.appendChild(placeholder);
 
-    for (const s of sessions) {
+    for (const c of campaigns) {
       const opt = document.createElement('option');
-      opt.value = s.id;
-      opt.textContent = s.label;
+      opt.value = c.slug;
+      opt.textContent = c.label || c.slug;
       sel.appendChild(opt);
     }
 
-    const next = selectedId && sessions.some((s) => s.id === selectedId)
-      ? selectedId
+    const next = selectedSlug && campaigns.some((c) => c.slug === selectedSlug)
+      ? selectedSlug
       : '';
     sel.value = next;
-    selectedSessionId = next || null;
-    sessionSelectBusy = false;
+    selectedCampaignSlug = next || null;
+    campaignSelectBusy = false;
   }
 
   function applyEmpty(meta) {
@@ -757,7 +757,7 @@
     if (payload.catalogs) catalogs = payload.catalogs;
     gateActors = payload.gateActors || {};
     lastDetailEvents = payload.detailEvents || [];
-    renderSessionSelect(payload.sessions || [], payload.selectedSessionId ?? null);
+    renderCampaignSelect(payload.campaigns || [], payload.selectedCampaignSlug ?? null);
 
     const restoredBadge = document.getElementById('b-restored');
     if (restoredBadge) {
@@ -812,12 +812,12 @@
     vscode.postMessage({ type: 'followActive' });
   });
 
-  document.getElementById('session-select')?.addEventListener('change', (e) => {
-    if (sessionSelectBusy) return;
-    const sessionId = e.target.value || null;
-    if (sessionId === selectedSessionId) return;
-    selectedSessionId = sessionId;
-    vscode.postMessage({ type: 'selectSession', sessionId });
+  document.getElementById('campaign-select')?.addEventListener('change', (e) => {
+    if (campaignSelectBusy) return;
+    const campaignSlug = e.target.value || null;
+    if (campaignSlug === selectedCampaignSlug) return;
+    selectedCampaignSlug = campaignSlug;
+    vscode.postMessage({ type: 'selectCampaign', campaignSlug });
   });
 
   // Single document-level handler: a node toggles the drawer, a click anywhere

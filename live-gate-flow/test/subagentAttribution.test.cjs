@@ -25,6 +25,12 @@ describe('gatesForSubagentText', () => {
     assert.deepEqual(gatesForSubagentText('--step1-normalize.md').gates, ['ga']);
     assert.ok(gatesForSubagentText('--step1-depth-triage.md').gates.includes('depth'));
   });
+
+  it('role declaration wins over upstream --step1.md mentions', () => {
+    const text =
+      'あなたは workflow-orchestrator Step③ 実装 Subagent です。参照: --step1.md --step2.md';
+    assert.deepEqual(gatesForSubagentText(text).gates, ['impl3']);
+  });
 });
 
 describe('subagent stop status', () => {

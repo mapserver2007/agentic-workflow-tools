@@ -1,12 +1,15 @@
 /**
  * Follow Active helpers (vscode-free).
- * Decide whether a progress.jsonl change should auto-select a session.
+ * Decide whether a progress.jsonl change should auto-select a campaign.
  */
 
 export type SessionFollowMode = 'follow' | 'pin';
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
 const PROGRESS_SUFFIX = '.progress.jsonl';
+const REPORT_SLUG_RE =
+  /(?:docs\/agent-tasks\/reports\/|reports\/)([A-Za-z0-9._-]+)\.md/gi;
+const ARTIFACT_SLUG_RE = /([A-Za-z0-9._-]+)--step\d+/gi;
 
 /**
  * `.../{sessionId}.progress.jsonl` → sessionId.
@@ -28,6 +31,19 @@ export function sessionIdFromProgressPath(
   // the original had an unexpected basename shape (already handled).
   void sep;
   return id;
+}
+
+/** Extract campaign slug mentions from progress / turns text. */
+export function extractCampaignSlugFromText(text: string): string | undefined {
+  if (!text) return undefined;
+  const found: string[] = [];
+  for (const m of text.matchAll(REPORT_SLUG_RE)) {
+    if (m[1]) found.push(m[1]);
+  }
+  for (const m of text.matchAll(ARTIFACT_SLUG_RE)) {
+    if (m[1]) found.push(m[1]);
+  }
+  return found.length ? found[found.length - 1] : undefined;
 }
 
 /**
