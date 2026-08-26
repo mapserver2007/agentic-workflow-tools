@@ -19,6 +19,8 @@
   let openGateId = null;
   /** Fine-grained progress.jsonl events (drawer only; never from coarse stream). */
   let lastDetailEvents = [];
+  /** Parsed `{slug}-review.md` group counts for the review node sublabel. */
+  let lastReviewGroupProgress = null;
   /** Drawer kind filter: all | prompt | shell | subagent */
   let logKindFilter = 'all';
   const nodeEls = {};
@@ -152,7 +154,10 @@
     const skip = getSkip();
     const chain = document.getElementById('chain');
     chain.innerHTML = '';
-    catalog.forEach((phase, pi) => {
+    const visiblePhases = catalog.filter((phase) =>
+      phase.gates.some((g) => !skip.has(g.id)),
+    );
+    visiblePhases.forEach((phase, pi) => {
       const col = document.createElement('div');
       col.className = 'chain-phase';
       col.dataset.phase = phase.id;
@@ -180,12 +185,15 @@
         el.setAttribute('tabindex', '0');
         el.title = `${g.name} — クリックでイベントログを表示`;
         const models = renderNodeModels(g.id);
-        el.innerHTML = `<div class="node-head"><div class="node-title">${esc(g.name)}</div><span class="exec-badge" id="exec-${g.id}" hidden></span></div><div class="node-type">${esc(g.type)}</div>${models}`;
+        const sublabel = g.id === 'review'
+          ? '<div class="node-sublabel" id="sublabel-review" hidden></div>'
+          : '';
+        el.innerHTML = `<div class="node-head"><div class="node-title">${esc(g.name)}</div><span class="exec-badge" id="exec-${g.id}" hidden></span></div><div class="node-type">${esc(g.type)}</div>${sublabel}${models}`;
         nodesWrap.appendChild(el);
         nodeEls[g.id] = el;
       });
       col.appendChild(nodesWrap);
-      if (pi < catalog.length - 1) {
+      if (pi < visiblePhases.length - 1) {
         const conn = document.createElement('div');
         conn.className = 'chain-connector';
         conn.id = 'conn-' + phase.id;
@@ -463,6 +471,21 @@
     lastFlowContext = null;
   }
 
+  function applyReviewSublabel(progress) {
+    const el = document.getElementById('sublabel-review');
+    if (!el) return;
+    if (!progress || !progress.must || !progress.should || !progress.none) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.hidden = false;
+    el.textContent =
+      `必須 ${progress.must.done}/${progress.must.total}` +
+      ` · 推奨 ${progress.should.done}/${progress.should.total}` +
+      ` · 不要 ${progress.none.done}/${progress.none.total}`;
+  }
+
   function applyGateBadges(execution) {
     gateOrder.forEach((g) => {
       const slot = document.getElementById('exec-' + g.id);
@@ -513,6 +536,7 @@
     });
 
     applyGateBadges(gateExec);
+    applyReviewSublabel(lastReviewGroupProgress);
 
     const ex = executionSummary(gateExec);
     document.getElementById('b-gates').textContent =
@@ -571,6 +595,7 @@
   function applyEmpty(meta) {
     activeWfId = null;
     gateOrder = [];
+    lastReviewGroupProgress = null;
     clearChainUI();
     document.getElementById('b-workflow').textContent = '—';
     document.getElementById('b-campaign').textContent = '—';
@@ -678,6 +703,7 @@
     if (kind === 'prompt') return 'PROMPT';
     if (kind === 'shell') return 'SHELL';
     if (kind === 'subagent_start' || kind === 'subagent_stop') return 'SUBAGENT';
+    if (kind === 'review_start') return 'REVIEW';
     return String(kind || 'EVENT').toUpperCase();
   }
 
@@ -757,6 +783,7 @@
     if (payload.catalogs) catalogs = payload.catalogs;
     gateActors = payload.gateActors || {};
     lastDetailEvents = payload.detailEvents || [];
+    lastReviewGroupProgress = payload.reviewGroupProgress || null;
     renderCampaignSelect(payload.campaigns || [], payload.selectedCampaignSlug ?? null);
 
     const restoredBadge = document.getElementById('b-restored');

@@ -3,7 +3,10 @@
  */
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
-const { latchDoneExecution } = require('../out/latchDone.js');
+const {
+  latchDoneExecution,
+  refreshCurrentGateExecution,
+} = require('../out/latchDone.js');
 
 describe('latchDoneExecution', () => {
   it('keeps done when history has done and next is infer', () => {
@@ -76,5 +79,43 @@ describe('latchDoneExecution', () => {
     const out = latchDoneExecution([], next, 'c1');
     assert.deepEqual(out, { ga: 'active' });
     assert.notEqual(out, next);
+  });
+
+  it('refreshes saved wait5 from current evidence before latching', () => {
+    assert.equal(
+      refreshCurrentGateExecution(
+        { wait5: 'skip', ga: 'done' },
+        { wait5: 'done', ga: 'pending' },
+        'wait5',
+      ).wait5,
+      'done',
+    );
+    assert.equal(
+      latchDoneExecution(
+        [{ campaignSlug: 'c1', gateExecution: { ga: 'done' } }],
+        refreshCurrentGateExecution(
+          { wait5: 'skip' },
+          { wait5: 'done' },
+          'wait5',
+        ),
+        'c1',
+      ).wait5,
+      'done',
+    );
+  });
+
+  it('does not refresh wait5 from foreign or absent current evidence', () => {
+    assert.equal(
+      refreshCurrentGateExecution({ wait5: 'skip' }, {}, 'wait5').wait5,
+      'skip',
+    );
+    assert.equal(
+      latchDoneExecution(
+        [{ campaignSlug: 'c1', gateExecution: { wait5: 'done' } }],
+        refreshCurrentGateExecution({ wait5: 'skip' }, { wait5: 'pending' }, 'wait5'),
+        'c1',
+      ).wait5,
+      'done',
+    );
   });
 });

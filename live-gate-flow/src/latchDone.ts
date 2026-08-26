@@ -55,3 +55,13 @@ export function latchDoneExecution(
   }
   return out;
 }
+
+/** Replace one gate with current evidence before applying the historical DONE latch. */
+export function refreshCurrentGateExecution(
+  saved: Record<string, GateExecutionStatus>,
+  current: Record<string, GateExecutionStatus>,
+  gateId: string,
+): Record<string, GateExecutionStatus> {
+  if (!Object.prototype.hasOwnProperty.call(current, gateId)) return { ...saved };
+  return { ...saved, [gateId]: current[gateId] };
+}

@@ -279,7 +279,7 @@ describe('v0.12.1: g4v step4 wrapper + banner over exit', () => {
       {
         command: 'bin/quality-gate verify',
         commandKey: 'verify',
-        gateIds: ['g4v', 'post'],
+        gateIds: ['g4v'],
         exitCode: 0,
         outputTail: '=== quality-gate verify ===\n',
         status: 'pass',
@@ -478,5 +478,71 @@ gate_results:
       ),
       'pass',
     );
+  });
+
+  const formCSlug = 'CAMPAIGN-FORM-C-g4v';
+
+  function formCYaml(over = {}) {
+    const status = over.status ?? 'complete';
+    const build = over.build ?? 'PASS';
+    const lint = over.lint ?? 'PASS';
+    const test = over.test ?? 'PASS';
+    const gen = over.gen;
+    const omit = new Set(over.omit ?? []);
+    const lines = ['---', `status: ${status}`, 'gate_results:'];
+    if (!omit.has('build')) lines.push(`  build: ${build}`);
+    if (!omit.has('lint')) lines.push(`  lint: ${lint}`);
+    if (!omit.has('test')) lines.push(`  test: ${test}`);
+    if (!omit.has('gen') && gen !== undefined) lines.push(`  gen: ${gen}`);
+    lines.push('test_summary: "ok"', 'advisory_loop_count: 0', '---', '');
+    return lines.join('\n');
+  }
+
+  function formCFm(over = {}) {
+    return parseFrontMatter(formCYaml(over));
+  }
+
+  function evalFormC(over = {}) {
+    const fm = formCFm(over);
+    return evaluateGateEvidence(
+      'orchestrator',
+      'g4v',
+      emptyCtx({
+        campaignSlug: formCSlug,
+        artifacts: [{ basename: `${formCSlug}--step4.md`, fm }],
+      }),
+    );
+  }
+
+  it('form C lowercase keys + PASS/SKIP → none', () => {
+    const fm = formCFm({ gen: 'SKIP' });
+    assert.equal(fm['gate_results.build'], 'PASS');
+    assert.equal(fm['gate_results.lint'], 'PASS');
+    assert.equal(fm['gate_results.test'], 'PASS');
+    assert.equal(fm['gate_results.gen'], 'SKIP');
+    assert.equal(evalFormC({ gen: 'SKIP' }), 'none');
+  });
+
+  it('form C gen: PASS → none', () => {
+    assert.equal(evalFormC({ gen: 'PASS' }), 'none');
+  });
+
+  it('form C gen: SKIPPED → none', () => {
+    assert.equal(evalFormC({ gen: 'SKIPPED' }), 'none');
+  });
+
+  it('form C build: FAIL → none', () => {
+    assert.equal(evalFormC({ build: 'FAIL', gen: 'SKIP' }), 'none');
+  });
+
+  it('form C status not complete → none', () => {
+    assert.equal(evalFormC({ status: 'draft', gen: 'SKIP' }), 'none');
+  });
+
+  it('form C missing required gate_results keys → none', () => {
+    assert.equal(evalFormC({ gen: 'SKIP', omit: ['build'] }), 'none');
+    assert.equal(evalFormC({ gen: 'SKIP', omit: ['lint'] }), 'none');
+    assert.equal(evalFormC({ gen: 'SKIP', omit: ['test'] }), 'none');
+    assert.equal(evalFormC({ omit: ['gen'] }), 'none');
   });
 });

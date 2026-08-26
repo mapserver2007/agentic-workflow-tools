@@ -47,6 +47,7 @@ export type StreamEventKind =
   | 'shell'
   | 'subagent_start'
   | 'subagent_stop'
+  | 'review_start'
   | 'artifact'
   | 'evidence';
 
@@ -124,15 +125,28 @@ export interface SessionListItem {
 
 /** Dropdown item: one in-progress workflow (= one campaign / report). */
 export interface CampaignListItem {
-  /** report basename, or `__bootstrap__{sessionId}` for Step① before artifacts. */
+  /** report/artifact campaign slug, or `__bootstrap__{sessionId}` before evidence exists. */
   slug: string;
   /** UI label (usually slug; bootstrap uses `— Step① 調査中 —`). */
   label: string;
   reportPath?: string;
-  kind: 'report' | 'step1-pending' | 'step1-bootstrap';
+  /** Report, Step① pending, Step②–④ artifact-only, or pre-artifact bootstrap. */
+  kind: 'report' | 'step1-pending' | 'artifact-pending' | 'step1-bootstrap';
   lastActivityMs: number;
   primarySessionId?: string;
   memberSessionIds?: string[];
+}
+
+export interface ReviewGroupCounts {
+  total: number;
+  done: number;
+  pending: number;
+}
+
+export interface ReviewGroupProgress {
+  must: ReviewGroupCounts;
+  should: ReviewGroupCounts;
+  none: ReviewGroupCounts;
 }
 
 export interface ExtensionStatePayload {
@@ -157,6 +171,8 @@ export interface ExtensionStatePayload {
   restoredFromLog?: boolean;
   /** Auto-follow prompt sessions (`follow`) or manual pin (`pin`). */
   followMode: SessionFollowMode;
+  /** Step ⑤ group counts from `{slug}-review.md`. Omitted when parse failed / absent. */
+  reviewGroupProgress?: ReviewGroupProgress;
 }
 
 export type FlowLogTrigger = 'detect' | 'select' | 'refresh';

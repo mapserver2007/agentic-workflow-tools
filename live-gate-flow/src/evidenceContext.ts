@@ -17,7 +17,16 @@ import {
   type ProgressEvidence,
 } from './progressLog';
 import { isSubagentSuccessStop } from './subagentAttribution';
+import { applyReviewSignalsToProgressGates, mergeReviewStarts } from './campaignMerge';
 import { parseFrontMatter } from './frontMatter';
+import { promoteEnvelopeMaxStep } from './catalogs';
+import {
+  DEFAULT_REVIEWS_GLOB,
+  isCampaignReviewReport,
+  parseReviewGroups,
+  reviewCacheStamp,
+  type ReviewGroupProgress,
+} from './reviewReport';
 import type { WorkflowId } from './types';
 
 export { parseFrontMatter } from './frontMatter';
@@ -27,6 +36,7 @@ export interface PathConfig {
   artifactsGlob: string;
   sessionDir: string;
   trackingDir: string;
+  reviewsGlob: string;
 }
 
 export interface LoadedEvidence {
@@ -35,11 +45,17 @@ export interface LoadedEvidence {
   /** Artifact URIs for the campaign (same order as context.artifacts when possible). */
   artifactUris: vscode.Uri[];
   reportUri: vscode.Uri | null;
+  /** Modification stamps used by campaign-level evidence cache invalidation. */
+  reportMtime: number;
+  trackerMtime: number;
   hasReport: boolean;
   hasTracker: boolean;
   progressGates: Record<string, 'active' | 'done'>;
   shellRuns: ShellRunEvidence[];
   progressEvidence: ProgressEvidence;
+  hasReviewReport: boolean;
+  reviewReportMtime: number;
+  reviewGroupProgress: ReviewGroupProgress | null;
   /** Envelope / approval helpers for tip resolution. */
   step2Status: string;
   step2ApprovalStatus: string;
@@ -69,6 +85,7 @@ export function readEvidencePathConfig(): PathConfig {
     artifactsGlob: cfg.get<string>('artifactsGlob', '.cursor/.artifacts/*--*.md'),
     sessionDir: cfg.get<string>('sessionDir', '.cursor/.session'),
     trackingDir: cfg.get<string>('trackingDir', '.cursor/.tracking'),
+    reviewsGlob: cfg.get<string>('reviewsGlob', DEFAULT_REVIEWS_GLOB),
   };
 }
 
@@ -143,7 +160,10 @@ function progressGatesOf(
       out[gateId] = st;
     }
   }
-  return out;
+  return applyReviewSignalsToProgressGates(out, {
+    reviewStarts: evidence.reviewStarts ?? [],
+    reviewActivity: evidence.reviewActivity ?? [],
+  });
 }
 
 async function cacheStamp(
@@ -152,6 +172,7 @@ async function cacheStamp(
   artifactUris: vscode.Uri[],
   reportUri: vscode.Uri | null,
   trackerUri: vscode.Uri | null,
+  reviewUri: vscode.Uri | null,
 ): Promise<string> {
   let maxArt = 0;
   for (const u of artifactUris) {
@@ -160,12 +181,14 @@ async function cacheStamp(
   const reportM = reportUri ? await statMtimeMs(reportUri) : 0;
   const trackerM = trackerUri ? await statMtimeMs(trackerUri) : 0;
   const progressM = await progressLogMtime(sessionId);
-  return `${sessionId}|${campaignSlug}|${maxArt}|${reportM}|${trackerM}|${progressM}`;
+  const reviewM = reviewUri ? await statMtimeMs(reviewUri) : 0;
+  return `${sessionId}|${campaignSlug}|${maxArt}|${reportM}|${trackerM}|${progressM}|${reviewCacheStamp(!!reviewUri, reviewM)}`;
 }
 
 /**
  * Load campaign + session evidence for contract evaluation / tip helpers.
  * Cached by `{sessionId}|{campaignSlug}` + max mtime of artifacts/report/tracker/progress.
+ * Empty `campaignSlug` (bootstrap) means zero campaign-owned evidence — not "unfiltered".
  */
 export async function loadEvidenceContext(
   sessionId: string,
@@ -179,20 +202,38 @@ export async function loadEvidenceContext(
   let reports = (await findFiles(paths.reportsGlob)).filter((u) => !isArchivePath(u.fsPath));
   if (campaignSlug) {
     reports = reports.filter((u) => basenameNoExt(u.fsPath) === campaignSlug);
+  } else {
+    // Bootstrap has no campaign identity; unrelated reports are not evidence.
+    reports = [];
   }
   const reportUri = reports[0] ?? null;
 
   const allArtifacts = await findFiles(paths.artifactsGlob);
   const artifactUris = campaignSlug
     ? allArtifacts.filter((u) => path.basename(u.fsPath).startsWith(`${campaignSlug}--`))
-    : allArtifacts;
+    : [];
 
   const trackerUri =
     root && sessionId
       ? vscode.Uri.joinPath(root, paths.trackingDir, `tracker-${sessionId}.md`)
       : null;
 
-  const stamp = await cacheStamp(sessionId, campaignSlug, artifactUris, reportUri, trackerUri);
+  const reviewUri = campaignSlug
+    ? (await findFiles(paths.reviewsGlob)).find(
+        (u) =>
+          !isArchivePath(u.fsPath) &&
+          isCampaignReviewReport(path.basename(u.fsPath), campaignSlug),
+      ) ?? null
+    : null;
+
+  const stamp = await cacheStamp(
+    sessionId,
+    campaignSlug,
+    artifactUris,
+    reportUri,
+    trackerUri,
+    reviewUri,
+  );
   const cached = cache.get(cacheKey);
   if (cached && cached.stamp === stamp) {
     return cached.loaded;
@@ -202,9 +243,18 @@ export async function loadEvidenceContext(
     loadShellRuns(sessionId),
     loadProgressEvidence(sessionId),
   ]);
+  const reviewStarts =
+    campaignSlug && !campaignSlug.startsWith('__bootstrap__')
+      ? mergeReviewStarts([progressEvidence.reviewStarts ?? []], campaignSlug)
+      : [];
+  const scopedProgressEvidence: ProgressEvidence = {
+    ...progressEvidence,
+    reviewStarts,
+  };
 
   const artifacts: ArtifactFrontMatter[] = [];
   let maxStep = 0;
+  let latestStep = 0;
   let step2Status = 'incomplete';
   let step2ApprovalStatus = '';
   let latestArtifact: vscode.Uri | null = null;
@@ -228,11 +278,13 @@ export async function loadEvidenceContext(
       step2Status = status;
       step2ApprovalStatus = (fm['implementation_approval.status'] || '').toLowerCase();
     }
-    if (step >= maxStep) {
-      maxStep = step;
+    // Stream still shows the newest file, including leftover step5/step6 envelopes.
+    if (step >= latestStep) {
+      latestStep = step;
       latestArtifact = uri;
       latestArtifactStatus = text ? status : 'incomplete';
     }
+    maxStep = promoteEnvelopeMaxStep(maxStep, step);
   }
 
   const hasReport = !!reportUri;
@@ -267,8 +319,13 @@ export async function loadEvidenceContext(
 
   const reportText = reportUri ? (await readText(reportUri)) ?? undefined : undefined;
 
+  const hasReviewReport = !!reviewUri;
+  const reviewReportMtime = reviewUri ? await statMtimeMs(reviewUri) : 0;
+  const reviewReportText = reviewUri ? (await readText(reviewUri)) : null;
+  const reviewGroupProgress = reviewReportText ? parseReviewGroups(reviewReportText) : null;
+
   const archivedReports = (await findFiles('docs/agent-tasks/reports/archives/*.md')).filter(
-    (u) => (campaignSlug ? basenameNoExt(u.fsPath) === campaignSlug : true),
+    (u) => campaignSlug ? basenameNoExt(u.fsPath) === campaignSlug : false,
   );
   const hasArchivedReport = archivedReports.length > 0;
 
@@ -299,6 +356,7 @@ export async function loadEvidenceContext(
       status: r.status,
       durationMs: r.durationMs,
     })),
+    reviewStarts,
   };
 
   const loaded: LoadedEvidence = {
@@ -306,11 +364,18 @@ export async function loadEvidenceContext(
     artifactBasenames: artifacts.map((a) => a.basename),
     artifactUris,
     reportUri,
+    reportMtime: reportUri ? await statMtimeMs(reportUri) : 0,
+    trackerMtime: trackerUri ? await statMtimeMs(trackerUri) : 0,
     hasReport,
     hasTracker,
-    progressGates: progressGatesOf(progressEvidence),
+    progressGates: applyReviewSignalsToProgressGates(progressGatesOf(scopedProgressEvidence), {
+      hasReviewReport,
+    }),
     shellRuns,
-    progressEvidence,
+    progressEvidence: scopedProgressEvidence,
+    hasReviewReport,
+    reviewReportMtime,
+    reviewGroupProgress,
     step2Status,
     step2ApprovalStatus,
     po2Approved,

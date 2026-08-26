@@ -16,6 +16,7 @@ import { progressLogMtime } from './progressLog';
 import {
   BOOTSTRAP_LABEL,
   BOOTSTRAP_PREFIX,
+  archivesGlobFrom,
   bootstrapSessionId,
   buildCampaignList,
   extractSlugMentions,
@@ -23,6 +24,7 @@ import {
   isValidCampaignSlug,
   makeBootstrapSlug,
   pickPrimarySession,
+  pickConcreteHandoffSlug,
   scorePrimarySession,
   type ArtifactSource,
   type BootstrapSource,
@@ -33,6 +35,7 @@ import {
 export {
   BOOTSTRAP_LABEL,
   BOOTSTRAP_PREFIX,
+  archivesGlobFrom,
   bootstrapSessionId,
   buildCampaignList,
   extractSlugMentions,
@@ -40,6 +43,7 @@ export {
   isValidCampaignSlug,
   makeBootstrapSlug,
   pickPrimarySession,
+  pickConcreteHandoffSlug,
   scorePrimarySession,
 };
 export type { ArtifactSource, BootstrapSource, PrimaryCandidate, ReportSource };
@@ -113,11 +117,23 @@ export async function listCampaigns(): Promise<CampaignListItem[]> {
     });
   }
 
+  const archivedUris = await vscode.workspace.findFiles(
+    new vscode.RelativePattern(root, archivesGlobFrom(paths.reportsGlob)),
+    null,
+    200,
+  );
+  const archivedSlugs = archivedUris
+    .map((u) => path.basename(u.fsPath, path.extname(u.fsPath)))
+    .filter((slug) => /^[A-Za-z0-9._-]+$/.test(slug));
+  const archived = new Set(archivedSlugs);
+
   const bootstraps: BootstrapSource[] = [];
   if (!reports.length) {
-    const hasStep1 = artifacts.some((a) =>
-      /^(.+)--step1(?:-(?:normalize|depth-triage))?\.md$/i.test(a.basename),
-    );
+    const hasStep1 = artifacts.some((a) => {
+      const m = /^(.+)--step1(?:-(?:normalize|depth-triage))?\.md$/i.exec(a.basename);
+      if (!m) return false;
+      return !archived.has(m[1]);
+    });
     if (!hasStep1) {
       const sessions = await listSessions();
       for (const s of sessions.slice(0, 20)) {
@@ -128,7 +144,12 @@ export async function listCampaigns(): Promise<CampaignListItem[]> {
     }
   }
 
-  const items = buildCampaignList({ reports, artifacts, bootstraps }) as CampaignListItem[];
+  const items = buildCampaignList({
+    reports,
+    artifacts,
+    bootstraps,
+    archivedSlugs,
+  }) as CampaignListItem[];
 
   for (const item of items) {
     if (item.kind === 'step1-bootstrap') continue;
@@ -274,6 +295,21 @@ export async function resolveCampaignSlugForFollow(
   const turns = await inferOrchestratorFromTurns(sessionId);
   if (turns.matched) return makeBootstrapSlug(sessionId);
   return undefined;
+}
+
+/**
+ * When a bootstrap row disappears because a named campaign appeared,
+ * pick the unique concrete slug for that session (or undefined to clear).
+ */
+export async function resolveBootstrapHandoffSlug(
+  bootstrapSlug: string,
+  campaignSlugs: string[],
+): Promise<string | undefined> {
+  const sessionId = bootstrapSessionId(bootstrapSlug);
+  if (!sessionId) return undefined;
+  const mentioned = await slugsFromSessionFiles(sessionId);
+  const resolved = await resolveCampaignSlug(sessionId);
+  return pickConcreteHandoffSlug(campaignSlugs, mentioned, resolved);
 }
 
 export type { SessionListItem };

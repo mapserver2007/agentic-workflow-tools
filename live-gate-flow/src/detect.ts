@@ -7,7 +7,7 @@ import {
   metaFromGate,
   streamModelFields,
 } from './gateActors';
-import type { ShellRunEvidence } from './gateEvidence';
+import { evaluateGateEvidence, type ShellRunEvidence } from './gateEvidence';
 import { shortCommand } from './gateCommandMap';
 import { loadModelConfig } from './modelConfig';
 import {
@@ -23,6 +23,13 @@ import {
 import { isBootstrapSlug } from './campaigns';
 import { buildEvidenceEvents, mergeDetailEvents } from './evidenceRows';
 import { isSubagentSuccessStop } from './subagentAttribution';
+import { resolveReviewPhase } from './reviewPhase';
+import {
+  hasG4eShellProgress,
+  hasQualityGateProgress,
+  resolveImplTestPhase,
+} from './implTestPhase';
+import { DEFAULT_REVIEWS_GLOB } from './reviewReport';
 import type {
   ExtensionStatePayload,
   GateDef,
@@ -33,11 +40,15 @@ import type {
   WorkflowMeta,
 } from './types';
 
+export { resolveReviewPhase } from './reviewPhase';
+export { resolveImplTestPhase } from './implTestPhase';
+
 export interface PathConfig {
   reportsGlob: string;
   artifactsGlob: string;
   sessionDir: string;
   trackingDir: string;
+  reviewsGlob: string;
 }
 
 export function readPathConfig(): PathConfig {
@@ -47,6 +58,7 @@ export function readPathConfig(): PathConfig {
     artifactsGlob: cfg.get<string>('artifactsGlob', '.cursor/.artifacts/*--*.md'),
     sessionDir: cfg.get<string>('sessionDir', '.cursor/.session'),
     trackingDir: cfg.get<string>('trackingDir', '.cursor/.tracking'),
+    reviewsGlob: cfg.get<string>('reviewsGlob', DEFAULT_REVIEWS_GLOB),
   };
 }
 
@@ -359,6 +371,13 @@ export function progressGatesFromEvidence(
       out[gateId] = st;
     }
   }
+  if (
+    ((evidence.reviewStarts?.length ?? 0) > 0 ||
+      (evidence.reviewActivity?.length ?? 0) > 0) &&
+    out.review !== 'done'
+  ) {
+    out.review = 'active';
+  }
   return out;
 }
 
@@ -424,6 +443,66 @@ async function detectOrchestrator(
   const shellRuns = loaded.shellRuns;
 
   let maxStep = loaded.maxStep;
+  const impl3Complete =
+    evaluateGateEvidence('orchestrator', 'impl3', loaded.context) === 'pass';
+  const rec3Complete =
+    evaluateGateEvidence('orchestrator', 'rec3', loaded.context) === 'pass';
+  const test4Complete =
+    evaluateGateEvidence('orchestrator', 'test4', loaded.context) === 'pass';
+  const g4eVerdict = evaluateGateEvidence('orchestrator', 'g4e', loaded.context);
+  const g4vVerdict = evaluateGateEvidence('orchestrator', 'g4v', loaded.context);
+  const rec4Complete =
+    evaluateGateEvidence('orchestrator', 'rec4', loaded.context) === 'pass';
+  // Step ④ has no envelope until `--step4.md`. Promote like review_start:
+  // test4 success stop or quality-gate / g4v PROGRESS moves tip off rec3.
+  const implTestPhase = resolveImplTestPhase({
+    maxStep,
+    impl3Started:
+      progressGates.impl3 === 'active' || progressGates.impl3 === 'done' || impl3Complete,
+    impl3Complete,
+    rec3Complete,
+    test4Started:
+      progressGates.test4 === 'active' || progressGates.test4 === 'done' || test4Complete,
+    test4Complete,
+    g4eComplete: g4eVerdict === 'pass',
+    g4eProgress:
+      g4eVerdict === 'pass' ||
+      g4eVerdict === 'fail' ||
+      progressGates.g4e === 'active' ||
+      progressGates.g4e === 'done' ||
+      hasG4eShellProgress(shellRuns),
+    g4vComplete: g4vVerdict === 'pass',
+    g4vProgress:
+      g4vVerdict === 'pass' ||
+      g4vVerdict === 'fail' ||
+      progressGates.g4v === 'active' ||
+      progressGates.g4v === 'done' ||
+      hasQualityGateProgress(shellRuns),
+    rec4Complete,
+  });
+  maxStep = implTestPhase.maxStep;
+  // Step ⑤ intentionally has no envelope. Promote the effective phase from
+  // review exit evidence or an observed review_start so ORCH_STEP_ACTIVE[5]
+  // (and tip=review) is reachable without `--step5.md`.
+  const reviewExitComplete =
+    evaluateGateEvidence('orchestrator', 'review', loaded.context) === 'pass';
+  const po5Complete =
+    evaluateGateEvidence('orchestrator', 'po5', loaded.context) === 'pass';
+  const chk6Complete =
+    evaluateGateEvidence('orchestrator', 'chk6', loaded.context) === 'pass';
+  const reviewStarted =
+    progressGates.review === 'active' ||
+    (loaded.progressEvidence.reviewStarts?.length ?? 0) > 0 ||
+    (loaded.progressEvidence.reviewActivity?.length ?? 0) > 0 ||
+    loaded.hasReviewReport;
+  const reviewPhase = resolveReviewPhase({
+    maxStep,
+    reviewExitComplete,
+    reviewStarted,
+    po5Complete,
+    chk6Complete,
+  });
+  maxStep = reviewPhase.maxStep;
   const step2Status = loaded.step2Status;
   const step2ApprovalStatus = loaded.step2ApprovalStatus;
   const latestArtifact = loaded.latestArtifact;
@@ -511,6 +590,24 @@ async function detectOrchestrator(
         if (!metaWf.skip.includes(g.id) && g.type !== 'STOP') states[g.id] = 'done';
       }
     }
+  }
+
+  // Step ③/④: overlay envelope-default tip (rec3 / wait5) with work-gate evidence.
+  if (implTestPhase.tipGate && maxStep >= 3 && maxStep <= 4) {
+    tipGate = implTestPhase.tipGate;
+    tipWait = !!implTestPhase.tipWait;
+    phaseSub = implTestPhase.phaseSub ?? phaseSub;
+    if (implTestPhase.phase) phase = implTestPhase.phase;
+  }
+
+  // The review exit is the transition into the boundary-only S5 view. The
+  // next actionable gate is the explicit PO approval; the review internals
+  // remain represented only by their exit evidence. While review_start is
+  // observed (and exit is incomplete), tip stays on `review`.
+  if (reviewPhase.tipGate) {
+    tipGate = reviewPhase.tipGate;
+    tipWait = !!reviewPhase.tipWait;
+    phaseSub = reviewPhase.phaseSub ?? phaseSub;
   }
 
   if (states[tipGate] !== 'skipped' && states[tipGate] !== 'done') {
@@ -609,7 +706,11 @@ async function detectOrchestrator(
             ? '調査完了の確認（requirements_ack）を待っています。'
             : tipGate === 'po2'
               ? '完成レポートのレビューと実装開始承認を待っています。'
-              : '次の明示指示（実装開始 / レビュー開始 等）を待っています。'
+              : tipGate === 'po5'
+                ? 'PO 完了承認を待っています。'
+                : tipGate === 'chk6'
+                  ? '完了チェック6項目の確認を待っています。'
+                  : '次の明示指示（実装開始 / レビュー開始 等）を待っています。'
         : undefined,
       aiProcessing: tipWait ? undefined : `${phase} を進行中…`,
       agentRole: tipActor.agentRole,
@@ -622,6 +723,7 @@ async function detectOrchestrator(
       sessionLabel: label,
     },
     catalogs,
+    reviewGroupProgress: loaded.reviewGroupProgress ?? undefined,
   };
 
   return attachGateExecution(coreBase, {
@@ -641,6 +743,7 @@ async function detectOrchestrator(
     step1Acked,
     analysisDepth: loaded.context.analysisDepth,
     subagentRuns: loaded.context.subagentRuns,
+    reviewStarts: loaded.context.reviewStarts,
   });
 }
 
@@ -655,7 +758,7 @@ export async function detectOrchestratorProgress(
   return detectOrchestrator(catalogs, paths, campaignSlug, hintSessionId);
 }
 
-/** Build Step ① snapshot when turns.jsonl shows /workflow-orchestrator and artifacts are not ready yet. */
+/** Build Step ① snapshot when turns/progress mention workflow-orchestrator and artifacts are not ready yet. */
 export async function buildOrchestratorStep1Snapshot(
   sessionId: string,
   turnsHint?: string,
@@ -740,6 +843,7 @@ export async function buildOrchestratorStep1Snapshot(
     step1Acked: loaded.step1Acked,
     analysisDepth: loaded.context.analysisDepth,
     subagentRuns: loaded.context.subagentRuns,
+    reviewStarts: loaded.context.reviewStarts,
   });
 }
 

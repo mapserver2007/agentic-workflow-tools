@@ -5,14 +5,54 @@
 export const BOOTSTRAP_PREFIX = '__bootstrap__';
 export const BOOTSTRAP_LABEL = '— Step① 調査中 —';
 
-const ARTIFACT_SLUG_RE = /^(.+)--step(?:\d+(?:-(?:normalize|depth-triage))?)\.md$/i;
-const STEP1_ARTIFACT_RE = /^(.+)--step1(?:-(?:normalize|depth-triage))?\.md$/i;
+/** Compact session id for disambiguating multiple in-flight bootstrap rows. */
+function bootstrapShortId(id: string): string {
+  if (id.length <= 8) return id;
+  return `${id.slice(0, 4)}…${id.slice(-4)}`;
+}
+
+/** HH:MM from an epoch-ms timestamp; null when not a usable timestamp. */
+function bootstrapClock(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Build a distinguishing label for a bootstrap (Step① 調査中) row.
+ * Guarantees uniqueness within `used` by appending a counter on collision.
+ */
+function uniqueBootstrapLabel(
+  b: { sessionId: string; lastActivityMs: number },
+  used: Set<string>,
+): string {
+  const clock = bootstrapClock(b.lastActivityMs);
+  const sid = bootstrapShortId(b.sessionId);
+  const suffix = clock ? `${clock} · ${sid}` : sid;
+  let label = `— Step① 調査中 (${suffix}) —`;
+  let n = 2;
+  while (used.has(label)) {
+    label = `— Step① 調査中 (${suffix} #${n}) —`;
+    n += 1;
+  }
+  return label;
+}
+
+const ARTIFACT_SLUG_RE =
+  /^(.+)--step([1-4])(?:-(?:normalize|depth-triage))?\.md$/i;
 const REPORT_SLUG_IN_TEXT_RE =
   /(?:docs\/agent-tasks\/reports\/|reports\/)([A-Za-z0-9._-]+)\.md/gi;
 const ARTIFACT_SLUG_IN_TEXT_RE = /([A-Za-z0-9._-]+)--step\d+/gi;
 const CAMPAIGN_SLUG_RE = /^[A-Za-z0-9._-]+$/;
 
-export type CampaignKind = 'report' | 'step1-pending' | 'step1-bootstrap';
+export type CampaignKind =
+  | 'report'
+  | 'step1-pending'
+  | 'artifact-pending'
+  | 'step1-bootstrap';
 
 export interface CampaignListItemCore {
   slug: string;
@@ -59,6 +99,18 @@ export function extractSlugMentions(text: string): string[] {
   return [...found];
 }
 
+/**
+ * Archive glob for the configured report location, e.g.
+ * `docs/agent-tasks/reports/*.md` → `docs/agent-tasks/reports/archives/*.md`.
+ */
+export function archivesGlobFrom(reportsGlob: string): string {
+  const norm = (reportsGlob || '').replace(/\\/g, '/').trim();
+  if (!norm) return 'archives/*.md';
+  const idx = norm.lastIndexOf('/');
+  if (idx < 0) return `archives/${norm}`;
+  return `${norm.slice(0, idx)}/archives/${norm.slice(idx + 1)}`;
+}
+
 export interface ReportSource {
   slug: string;
   reportPath: string;
@@ -76,13 +128,16 @@ export interface BootstrapSource {
 }
 
 /**
- * Build campaign dropdown rows from reports / step1 artifacts / bootstrap sessions.
+ * Build campaign dropdown rows from reports / step1–4 artifacts / bootstrap sessions.
  */
 export function buildCampaignList(opts: {
   reports: ReportSource[];
   artifacts: ArtifactSource[];
   bootstraps: BootstrapSource[];
+  /** Report slugs already in archives/ — leftover artifacts must not reappear. */
+  archivedSlugs?: string[];
 }): CampaignListItemCore[] {
+  const archived = new Set(opts.archivedSlugs ?? []);
   const bySlug = new Map<string, CampaignListItemCore>();
 
   for (const r of opts.reports) {
@@ -96,38 +151,41 @@ export function buildCampaignList(opts: {
   }
 
   for (const a of opts.artifacts) {
-    const m = STEP1_ARTIFACT_RE.exec(a.basename);
+    const m = ARTIFACT_SLUG_RE.exec(a.basename);
     if (!m) continue;
     const slug = m[1];
+    const step = Number(m[2]);
+    if (!isValidCampaignSlug(slug)) continue;
     const existing = bySlug.get(slug);
     if (existing) {
       existing.lastActivityMs = Math.max(existing.lastActivityMs, a.mtimeMs);
+      if (existing.kind === 'artifact-pending' && step === 1) {
+        existing.kind = 'step1-pending';
+      }
       continue;
     }
+    if (archived.has(slug)) continue;
     bySlug.set(slug, {
       slug,
       label: slug,
-      kind: 'step1-pending',
+      kind: step === 1 ? 'step1-pending' : 'artifact-pending',
       lastActivityMs: a.mtimeMs,
     });
   }
 
-  for (const a of opts.artifacts) {
-    const m = ARTIFACT_SLUG_RE.exec(a.basename);
-    if (!m) continue;
-    const existing = bySlug.get(m[1]);
-    if (existing) {
-      existing.lastActivityMs = Math.max(existing.lastActivityMs, a.mtimeMs);
-    }
-  }
-
   const hasConcrete = bySlug.size > 0;
   if (!hasConcrete) {
+    const disambiguate = opts.bootstraps.length > 1;
+    const usedLabels = new Set<string>();
     for (const b of opts.bootstraps) {
       const slug = makeBootstrapSlug(b.sessionId);
+      const label = disambiguate
+        ? uniqueBootstrapLabel(b, usedLabels)
+        : BOOTSTRAP_LABEL;
+      usedLabels.add(label);
       bySlug.set(slug, {
         slug,
-        label: BOOTSTRAP_LABEL,
+        label,
         kind: 'step1-bootstrap',
         lastActivityMs: b.lastActivityMs,
         primarySessionId: b.sessionId,
@@ -168,4 +226,37 @@ export function pickPrimarySession(candidates: PrimaryCandidate[]): string | und
     }
   }
   return best.id;
+}
+
+/**
+ * Pick a unique concrete campaign slug for bootstrap → named-campaign handoff.
+ * Multiple mentions only win when `resolvedSlug` confirms one of them.
+ */
+export function pickConcreteHandoffSlug(
+  campaignSlugs: string[],
+  mentionedSlugs: string[],
+  resolvedSlug?: string,
+): string | undefined {
+  const inList: string[] = [];
+  const seen = new Set<string>();
+  for (const slug of mentionedSlugs) {
+    if (!slug || isBootstrapSlug(slug)) continue;
+    if (!campaignSlugs.includes(slug)) continue;
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    inList.push(slug);
+  }
+  if (inList.length === 1) return inList[0];
+  if (inList.length > 1) {
+    if (resolvedSlug && inList.includes(resolvedSlug)) return resolvedSlug;
+    return undefined;
+  }
+  if (
+    resolvedSlug &&
+    !isBootstrapSlug(resolvedSlug) &&
+    campaignSlugs.includes(resolvedSlug)
+  ) {
+    return resolvedSlug;
+  }
+  return undefined;
 }

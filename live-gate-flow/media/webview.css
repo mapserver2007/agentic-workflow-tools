@@ -179,6 +179,15 @@
       color: #9ca3af; background: #2a303a; border-color: #4b5563;
     }
     .node .node-type { font-size: 0.54rem; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0; }
+    .node .node-sublabel {
+      margin-top: 4px;
+      font-size: 0.5rem;
+      line-height: 1.35;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node.lit .node-sublabel { color: var(--text); opacity: 0.88; }
     .node-models {
       margin-top: 7px; padding-top: 7px;
       border-top: 1px solid rgba(36,48,68,.65);

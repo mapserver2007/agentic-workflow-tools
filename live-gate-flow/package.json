@@ -2,7 +2,7 @@
   "name": "live-gate-flow",
   "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress from per-session flow logs (orchestrator write path via file watcher).",
-  "version": "0.13.1",
+  "version": "0.14.13",
   "publisher": "ryuichi-tanaka",
   "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
@@ -66,6 +66,11 @@
           "type": "string",
           "default": ".cursor/.tracking",
           "description": "Directory for tracker-{session_id}.md files."
+        },
+        "workflowProgress.reviewsGlob": {
+          "type": "string",
+          "default": "docs/agent-tasks/reviews/*-review.md",
+          "description": "Glob for campaign review reports ({slug}-review.md). Archives are excluded by the detector."
         },
         "workflowProgress.mainAgentModel": {
           "type": "string",

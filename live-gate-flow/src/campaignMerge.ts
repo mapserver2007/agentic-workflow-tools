@@ -4,6 +4,7 @@
 
 import type { EvidenceSubagentRun, ShellRunEvidence } from './gateEvidence';
 import { isSubagentSuccessStop } from './subagentAttribution';
+import type { ProgressReviewActivity, ProgressReviewStart } from './progressParse';
 
 export interface ProgressSubagentLike {
   id?: string;
@@ -21,6 +22,8 @@ export interface MergedProgressBits {
   shellRuns: ShellRunEvidence[];
   subagentRuns: EvidenceSubagentRun[];
   progressGates: Record<string, 'active' | 'done'>;
+  reviewStarts: ProgressReviewStart[];
+  reviewActivity: ProgressReviewActivity[];
 }
 
 function atSecondKey(at?: string): string {
@@ -117,6 +120,73 @@ export function mergeShellRuns(runsLists: ShellRunEvidence[][]): ShellRunEvidenc
   return merged;
 }
 
+/**
+ * Campaign boundary for review_start / reviewActivity.
+ * Tagged events must match the selected slug; untagged events are kept only
+ * when the source session is already a campaign member.
+ */
+export function reviewSignalBelongsToCampaign(
+  ev: { campaign?: string },
+  campaignSlug: string,
+  sessionIsMember: boolean,
+): boolean {
+  if (!campaignSlug) return false;
+  const tagged = (ev.campaign ?? '').trim();
+  if (tagged) return tagged === campaignSlug;
+  return sessionIsMember;
+}
+
+function acceptReviewSignal(
+  ev: { campaign?: string } | null | undefined,
+  campaignSlug?: string,
+): boolean {
+  if (!ev) return false;
+  if (campaignSlug == null) return true;
+  return reviewSignalBelongsToCampaign(ev, campaignSlug, true);
+}
+
+/** Flatten + light-dedupe review_start events across members. */
+export function mergeReviewStarts(
+  lists: ProgressReviewStart[][],
+  campaignSlug?: string,
+): ProgressReviewStart[] {
+  const best = new Map<string, ProgressReviewStart>();
+  const order: string[] = [];
+  for (const list of lists) {
+    for (const ev of list) {
+      if (!ev || ev.gateId !== 'review') continue;
+      if (!acceptReviewSignal(ev, campaignSlug)) continue;
+      const key = `${atSecondKey(ev.at)}\0${ev.campaign ?? ''}\0${ev.pr ?? ''}`;
+      if (!best.has(key)) {
+        best.set(key, ev);
+        order.push(key);
+      }
+    }
+  }
+  return order.map((k) => best.get(k)!);
+}
+
+/** Flatten + light-dedupe review activity (PR prompt / github-pr-*-safe). */
+export function mergeReviewActivity(
+  lists: ProgressReviewActivity[][],
+  campaignSlug?: string,
+): ProgressReviewActivity[] {
+  const best = new Map<string, ProgressReviewActivity>();
+  const order: string[] = [];
+  for (const list of lists) {
+    for (const ev of list) {
+      if (!ev) continue;
+      if (!acceptReviewSignal(ev, campaignSlug)) continue;
+      const key = `${ev.kind}\0${atSecondKey(ev.at)}\0${ev.summary ?? ''}\0${ev.campaign ?? ''}`;
+      if (!best.has(key)) {
+        best.set(key, ev);
+        order.push(key);
+      }
+    }
+  }
+  return order.map((k) => best.get(k)!);
+}
+
 export function progressGatesFromSubagents(
   subagentRuns: EvidenceSubagentRun[],
 ): Record<string, 'active' | 'done'> {
@@ -136,15 +206,62 @@ export function progressGatesFromSubagents(
   return out;
 }
 
+/** Apply review signals → progressGates.review=active (does not upgrade done). */
+export function applyReviewSignalsToProgressGates(
+  progressGates: Record<string, 'active' | 'done'>,
+  opts: {
+    reviewStarts?: ProgressReviewStart[];
+    reviewActivity?: ProgressReviewActivity[];
+    hasReviewReport?: boolean;
+  } = {},
+): Record<string, 'active' | 'done'> {
+  const hasStart = (opts.reviewStarts?.length ?? 0) > 0;
+  const hasActivity = (opts.reviewActivity?.length ?? 0) > 0;
+  if (!hasStart && !hasActivity && !opts.hasReviewReport) return progressGates;
+  const out = { ...progressGates };
+  if (out.review !== 'done') out.review = 'active';
+  return out;
+}
+
+/** Apply review_start → progressGates.review=active (does not upgrade done). */
+export function applyReviewStartsToProgressGates(
+  progressGates: Record<string, 'active' | 'done'>,
+  reviewStarts: ProgressReviewStart[],
+): Record<string, 'active' | 'done'> {
+  return applyReviewSignalsToProgressGates(progressGates, { reviewStarts });
+}
+
 export function mergeProgressBits(runsLists: {
   shells: ShellRunEvidence[][];
   subagents: ProgressSubagentLike[][];
+  reviewStarts?: ProgressReviewStart[][];
+  reviewActivity?: ProgressReviewActivity[][];
+  campaignSlug?: string;
+  hasReviewReport?: boolean;
 }): MergedProgressBits {
   const subagentRuns = mergeSubagentRuns(runsLists.subagents);
+  const reviewStarts = mergeReviewStarts(
+    runsLists.reviewStarts ?? [],
+    runsLists.campaignSlug,
+  );
+  const reviewActivity = mergeReviewActivity(
+    runsLists.reviewActivity ?? [],
+    runsLists.campaignSlug,
+  );
+  const progressGates = applyReviewSignalsToProgressGates(
+    progressGatesFromSubagents(subagentRuns),
+    {
+      reviewStarts,
+      reviewActivity,
+      hasReviewReport: runsLists.hasReviewReport,
+    },
+  );
   return {
     shellRuns: mergeShellRuns(runsLists.shells),
     subagentRuns,
-    progressGates: progressGatesFromSubagents(subagentRuns),
+    progressGates,
+    reviewStarts,
+    reviewActivity,
   };
 }
 

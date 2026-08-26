@@ -7,6 +7,16 @@ import {
   type ShellRunEvidence,
 } from './gateEvidence';
 import { gatesForSubagentText } from './subagentAttribution';
+import {
+  emptyProgressEvidence,
+  isReviewPromptSummary,
+  isReviewShellCommand,
+  parseProgressEvidence,
+  type ProgressEvidence,
+  type ProgressReviewActivity,
+  type ProgressReviewStart,
+  type ProgressSubagentRun,
+} from './progressParse';
 import type { StreamEvent, StreamEventKind, WorkflowId } from './types';
 
 /**
@@ -18,43 +28,19 @@ import type { StreamEvent, StreamEventKind, WorkflowId } from './types';
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
 /** `auto-smart` etc. are composer selection labels, not resolved model slugs. */
 const AUTO_MODEL_RE = /^auto(?:$|[-_])/i;
-const MAIN_PRECISE_KINDS = new Set(['thought', 'response', 'prompt']);
-const DETAIL_KINDS = new Set<string>(['prompt', 'shell', 'subagent_start', 'subagent_stop']);
+const DETAIL_KINDS = new Set<string>([
+  'prompt',
+  'shell',
+  'subagent_start',
+  'subagent_stop',
+  'review_start',
+]);
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_DETAIL_EVENTS = 300;
 const PROMPT_SUMMARY_MAX = 200;
 
-export interface ProgressSubagentRun {
-  /** Cursor subagent id; matches the transcript basename when available. */
-  id?: string;
-  gateIds: string[];
-  step: number | null;
-  model: string;
-  subagentType?: string;
-  description?: string;
-  at?: string;
-  /** True after a matching subagent_stop was observed. */
-  stopped?: boolean;
-  status?: string;
-  durationMs?: number;
-}
-
-export interface ProgressEvidence {
-  /** Resolved MAIN slug (`auto-*` labels excluded). */
-  mainModel?: string;
-  /** Kind of the event the resolved slug came from (`thought` / `shell` …). */
-  mainKind?: string;
-  mainAt?: string;
-  /** Composer selection label, e.g. `auto-smart`. */
-  mainSelection?: string;
-  subagents: ProgressSubagentRun[];
-}
-
-interface ModelHit {
-  model: string;
-  kind: string;
-  at?: string;
-}
+export type { ProgressEvidence, ProgressReviewActivity, ProgressReviewStart, ProgressSubagentRun };
+export { parseProgressEvidence } from './progressParse';
 
 interface CacheEntry {
   mtime: number;
@@ -78,7 +64,7 @@ const detailCache = new Map<string, DetailCacheEntry>();
 const shellCache = new Map<string, ShellCacheEntry>();
 
 function emptyEvidence(): ProgressEvidence {
-  return { subagents: [] };
+  return emptyProgressEvidence();
 }
 
 function sessionDirSetting(): string {
@@ -114,91 +100,11 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
 interface RawEvent {
   at?: string;
   kind?: string;
   summary?: string;
   extra?: Record<string, unknown>;
-}
-
-function parseLines(text: string): ProgressEvidence {
-  const evidence = emptyEvidence();
-  let precise: ModelHit | undefined;
-  let coarse: ModelHit | undefined;
-  let selection: string | undefined;
-  const byId = new Map<string, ProgressSubagentRun>();
-
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let obj: RawEvent;
-    try {
-      obj = JSON.parse(trimmed) as RawEvent;
-    } catch {
-      continue;
-    }
-    const kind = asString(obj.kind);
-    if (!kind) continue;
-    const extra = obj.extra ?? {};
-
-    if (kind === 'subagent_start' || kind === 'subagent_stop') {
-      const model = asString(extra.subagent_model) || asString(extra.model);
-      if (!model) continue;
-      const blob = [asString(extra.task), asString(extra.description), asString(obj.summary)].join(
-        '\n',
-      );
-      const { gates, step } = gatesForSubagentText(blob);
-      const id = asString(extra.subagent_id);
-      const existing = id ? byId.get(id) : undefined;
-      const run: ProgressSubagentRun = existing ?? {
-        id: id || undefined,
-        gateIds: gates,
-        step,
-        model,
-        subagentType: asString(extra.subagent_type) || undefined,
-        description: asString(extra.description) || undefined,
-        at: obj.at,
-      };
-      if (!existing) {
-        if (id) byId.set(id, run);
-        evidence.subagents.push(run);
-      } else if (gates.length && !existing.gateIds.length) {
-        existing.gateIds = gates;
-        existing.step = step;
-      }
-      if (kind === 'subagent_stop') {
-        run.stopped = true;
-        run.status = asString(extra.status) || run.status;
-        run.durationMs = asNumber(extra.duration_ms) ?? run.durationMs;
-      }
-      continue;
-    }
-
-    // MAIN candidates. `subagent_*` kinds above carry the SUB model in `extra.model`.
-    const model = asString(extra.model);
-    if (!model) continue;
-    if (kind === 'prompt') selection = model;
-    if (AUTO_MODEL_RE.test(model)) continue;
-    const hit: ModelHit = { model, kind, at: obj.at };
-    if (MAIN_PRECISE_KINDS.has(kind)) precise = hit;
-    else if (kind === 'shell') coarse = hit;
-  }
-
-  const main = precise ?? coarse;
-  if (main) {
-    evidence.mainModel = main.model;
-    evidence.mainKind = main.kind;
-    evidence.mainAt = main.at;
-  } else if (selection) {
-    evidence.mainModel = selection;
-    evidence.mainKind = 'prompt';
-  }
-  evidence.mainSelection = selection;
-  return evidence;
 }
 
 function fmtTsFromAt(at?: string): string {
@@ -395,7 +301,14 @@ function parseDetailEvents(
 
     if (kind === 'shell') {
       const mapped = gatesForCommand(fullSummary);
-      const gateIds = mapped.length ? mapped : tip ? [tip] : [];
+      const reviewShell = isReviewShellCommand(fullSummary);
+      const gateIds = mapped.length
+        ? mapped
+        : reviewShell
+          ? ['review']
+          : tip
+            ? [tip]
+            : [];
       if (!gateIds.length) continue;
       const model = asString(extra.model);
       const exitCode = exitCodeFromExtra(extra);
@@ -406,7 +319,7 @@ function parseDetailEvents(
             kind: 'shell',
             at: obj.at,
             gateId,
-            step: null,
+            step: reviewShell ? 5 : null,
             prompt: summary,
             status: detailStatusFromShell(workflowId, gateId, fullSummary, exitCode, outputTail),
             agentRole: 'main',
@@ -417,7 +330,51 @@ function parseDetailEvents(
       continue;
     }
 
-    // prompt → tip gate when attribution is unknown
+    if (kind === 'review_start') {
+      const gateRaw = asString(extra.gate_id).trim();
+      const gateId = gateRaw || 'review';
+      if (gateId !== 'review') continue;
+      const parts = [
+        'review_start',
+        asString(extra.campaign),
+        asString(extra.pr) ? `pr=${asString(extra.pr)}` : '',
+        fullSummary,
+      ].filter(Boolean);
+      events.push(
+        makeDetailEvent({
+          kind: 'review_start',
+          at: obj.at,
+          gateId,
+          step: 5,
+          prompt: truncateSummary(parts.join(' · ')),
+          status: 'active',
+          agentRole: 'main',
+          agentModel: asString(extra.model) || undefined,
+        }),
+      );
+      continue;
+    }
+
+    // prompt → review when PR URL / #N is observed; else tip gate
+    if (kind === 'prompt') {
+      const reviewPrompt = isReviewPromptSummary(fullSummary);
+      const gateId = reviewPrompt ? 'review' : tip;
+      if (!gateId) continue;
+      const model = asString(extra.model);
+      events.push(
+        makeDetailEvent({
+          kind: kind as StreamEventKind,
+          at: obj.at,
+          gateId,
+          step: reviewPrompt ? 5 : null,
+          prompt: summary,
+          status: 'pass',
+          agentRole: 'main',
+          agentModel: model || undefined,
+        }),
+      );
+      continue;
+    }
     if (!tip) continue;
     const model = asString(extra.model);
     events.push(
@@ -487,7 +444,7 @@ export async function loadProgressEvidence(sessionId: string): Promise<ProgressE
 
     const data = await vscode.workspace.fs.readFile(uri);
     if (data.byteLength > MAX_BYTES) return emptyEvidence();
-    const evidence = parseLines(Buffer.from(data).toString('utf8'));
+    const evidence = parseProgressEvidence(Buffer.from(data).toString('utf8'));
     cache.set(sessionId, { mtime, evidence });
     return evidence;
   } catch {

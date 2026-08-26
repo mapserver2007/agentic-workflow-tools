@@ -97,8 +97,8 @@ describe('pre-arch / pre-warn', () => {
     assert.equal(evaluateGateEvidence('orchestrator', 'pre-arch', emptyCtx({ shellRuns })), 'pass');
     assert.equal(evaluateGateEvidence('orchestrator', 'pre-warn', emptyCtx({ shellRuns })), 'pass');
     const execution = resolveGateExecution(execCtx({ shellRuns }));
-    assert.equal(execution['pre-arch'], 'done');
-    assert.equal(execution['pre-warn'], 'done');
+    assert.equal(execution['pre-arch'], 'skip');
+    assert.equal(execution['pre-warn'], 'skip');
   });
 
   it('FAIL ARCH banner → pre-arch fail', () => {
@@ -123,7 +123,7 @@ describe('artifact / stop / neverAuto', () => {
       {
         command: 'bin/quality-gate verify',
         commandKey: 'verify',
-        gateIds: ['g4v', 'post'],
+        gateIds: ['g4v'],
         exitCode: 0,
         outputTail: '=== quality-gate verify ===\n',
         status: 'pass',
@@ -138,7 +138,7 @@ describe('artifact / stop / neverAuto', () => {
       {
         command: 'bin/quality-gate verify',
         commandKey: 'verify',
-        gateIds: ['g4v', 'post'],
+        gateIds: ['g4v'],
         outputTail: '=== quality-gate verify ===\n',
         status: 'unknown',
       },
@@ -355,5 +355,262 @@ describe('subagentRun work gates', () => {
       resolveGateExecution(execCtx({ analysisDepth: 'standard', subagentRuns: two })).deep,
       'skip',
     );
+  });
+});
+
+describe('v0.14.0: S5 boundary gates', () => {
+  const { gatesForCommand } = require('../out/gateCommandMap.js');
+
+  const reportExit = '- [x] PRレビュー検証完了\n';
+  const trackerApproved = '## レビュー完了承認\n承認取得済み\n';
+  const trackerOpen = '## レビュー完了承認\n未対応あり\n';
+
+  it('pre phase gates are skip (UI hidden); contracts still evaluate', () => {
+    const pre = orch.catalog.find((p) => p.id === 'pre');
+    assert.ok(pre);
+    const visible = pre.gates.filter((g) => !orch.skip.includes(g.id)).map((g) => g.id);
+    assert.deepEqual(visible, []);
+    for (const id of ['pre-arch', 'pre-warn']) {
+      assert.ok(orch.skip.includes(id), id);
+    }
+    const execution = resolveGateExecution(execCtx());
+    assert.equal(execution['pre-arch'], 'skip');
+    assert.equal(execution['pre-warn'], 'skip');
+  });
+
+  it('S5 catalog keeps devin/url/review/po5/g6; ORCH_SKIP has no g5', () => {
+    const s5 = orch.catalog.find((p) => p.id === 's5');
+    assert.ok(s5);
+    assert.deepEqual(
+      s5.gates.map((g) => g.id),
+      ['devin', 'url', 'review', 'po5', 'g6'],
+    );
+    assert.ok(!orch.skip.includes('g5'));
+    const wait5 = orch.catalog
+      .find((p) => p.id === 's4')
+      ?.gates.find((g) => g.id === 'wait5');
+    assert.ok(wait5);
+  });
+
+  it('S5 visible gates are review + po5 + g6; devin/url are skip', () => {
+    const s5 = orch.catalog.find((p) => p.id === 's5');
+    assert.ok(s5);
+    const visible = s5.gates.filter((g) => !orch.skip.includes(g.id)).map((g) => g.id);
+    assert.deepEqual(visible, ['review', 'po5', 'g6']);
+    for (const id of ['devin', 'url']) {
+      assert.ok(orch.skip.includes(id), id);
+    }
+    const execution = resolveGateExecution(execCtx());
+    assert.equal(execution.devin, 'skip');
+    assert.equal(execution.url, 'skip');
+    assert.ok(!orch.skip.includes('review'));
+  });
+
+  it('review_start completes wait5 but not review', () => {
+    const reviewStart = {
+      gateId: 'review',
+      campaign: 'TICKET-demo',
+      at: '2026-08-20T01:02:03.000Z',
+    };
+    const ctx = emptyCtx({ reviewStarts: [reviewStart] });
+    assert.equal(ORCH_EVIDENCE.wait5.rules.some((r) => r.class === 'reviewStart'), true);
+    assert.equal(evaluateGateEvidence('orchestrator', 'wait5', ctx), 'pass');
+    assert.equal(evaluateGateEvidence('orchestrator', 'review', ctx), 'none');
+    const trace = explainGateEvidence('orchestrator', 'wait5', ctx).traces.find(
+      (t) => t.source === 'progress' && t.verdict === 'pass',
+    );
+    assert.ok(trace);
+    assert.equal(trace.ref, 'review_start');
+    assert.equal(trace.at, reviewStart.at);
+
+    const execution = resolveGateExecution(execCtx({ reviewStarts: [reviewStart] }));
+    assert.equal(execution.wait5, 'done');
+    assert.notEqual(execution.review, 'done');
+  });
+
+  it('wait5 stays pending without review_start even when phase state is done', () => {
+    const gateStates = baseStates();
+    gateStates.wait5 = 'done';
+    const execution = resolveGateExecution(execCtx({ gateStates }));
+    assert.notEqual(execution.wait5, 'done');
+    assert.equal(evaluateGateEvidence('orchestrator', 'wait5', emptyCtx()), 'none');
+  });
+
+  it('review activity alone does not complete wait5', () => {
+    const execution = resolveGateExecution(
+      execCtx({
+        progressGates: { review: 'active' },
+        hasReviewReport: true,
+      }),
+    );
+    assert.notEqual(execution.wait5, 'done');
+    assert.equal(evaluateGateEvidence('orchestrator', 'wait5', emptyCtx()), 'none');
+  });
+
+  it('review DONE via report check', () => {
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'review',
+        emptyCtx({ reportText: reportExit }),
+      ),
+      'pass',
+    );
+  });
+
+  it('review DONE via tracker reviewApproval', () => {
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'review',
+        emptyCtx({ trackerText: trackerApproved }),
+      ),
+      'pass',
+    );
+  });
+
+  it('review unmet without exit evidence', () => {
+    assert.equal(evaluateGateEvidence('orchestrator', 'review', emptyCtx()), 'none');
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'review',
+        emptyCtx({ trackerText: trackerOpen }),
+      ),
+      'none',
+    );
+  });
+
+  it('exit evidence also completes wait5 / devin / url', () => {
+    const ctx = emptyCtx({ reportText: reportExit });
+    for (const id of ['wait5', 'devin', 'url', 'review']) {
+      assert.equal(evaluateGateEvidence('orchestrator', id, ctx), 'pass', id);
+    }
+  });
+
+  it('in-progress: wait5/devin/url/review evidence is none', () => {
+    for (const id of ['wait5', 'devin', 'url', 'review']) {
+      assert.equal(evaluateGateEvidence('orchestrator', id, emptyCtx()), 'none', id);
+    }
+  });
+
+  it('po5 / g6 regression via tracker reviewApproval', () => {
+    const ctx = emptyCtx({ trackerText: trackerApproved });
+    assert.equal(evaluateGateEvidence('orchestrator', 'po5', ctx), 'pass');
+    assert.equal(evaluateGateEvidence('orchestrator', 'g6', ctx), 'pass');
+  });
+
+  it('removed ACR / post / g5 / rev-go contracts', () => {
+    for (const id of ['acr1', 'acr56', 'acr7', 'post', 'g5', 'rev-go']) {
+      assert.equal(evidenceRuleFor('orchestrator', id), undefined, id);
+    }
+  });
+
+  it('command map: step5→wait5, verify→g4v only', () => {
+    assert.deepEqual(gatesForCommand('workflow-gate.sh step5'), ['wait5']);
+    assert.deepEqual(gatesForCommand('bin/quality-gate verify'), ['g4v']);
+  });
+});
+
+describe('v0.14.7: S6 two-box UI', () => {
+  const { promoteEnvelopeMaxStep } = require('../out/catalogs.js');
+  const CHK6 = [
+    '実装完了',
+    'テスト完了',
+    'コードゲート通過',
+    'PRレビュー検証完了',
+    'maintenance-docs/ 起票判定',
+    'ADR 起票判定',
+  ];
+
+  function chk6Report(omit = []) {
+    const skip = new Set(omit);
+    return CHK6.filter((c) => !skip.has(c))
+      .map((c) => `- [x] ${c}`)
+      .join('\n');
+  }
+
+  it('S6 visible gates are chk6 + garch; mdoc6/move/gotcha are skip', () => {
+    const s6 = orch.catalog.find((p) => p.id === 's6');
+    assert.ok(s6);
+    assert.deepEqual(
+      s6.gates.map((g) => g.id),
+      ['mdoc6', 'chk6', 'move', 'garch', 'gotcha'],
+    );
+    for (const id of ['mdoc6', 'move', 'gotcha']) {
+      assert.ok(orch.skip.includes(id), id);
+    }
+    assert.ok(!orch.skip.includes('chk6'));
+    assert.ok(!orch.skip.includes('garch'));
+    const execution = resolveGateExecution(execCtx());
+    assert.equal(execution.mdoc6, 'skip');
+    assert.equal(execution.move, 'skip');
+    assert.equal(execution.gotcha, 'skip');
+  });
+
+  it('chk6 stays none until all 6 items are checked', () => {
+    assert.equal(evaluateGateEvidence('orchestrator', 'chk6', emptyCtx()), 'none');
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'chk6',
+        emptyCtx({ reportText: chk6Report(['ADR 起票判定']) }),
+      ),
+      'none',
+    );
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'chk6',
+        emptyCtx({ reportText: chk6Report() }),
+      ),
+      'pass',
+    );
+  });
+
+  it('garch PASS / FAIL via archive banners', () => {
+    const passRuns = [
+      {
+        command: 'bash .cursor/skills/session-handover/scripts/workflow-gate.sh archive',
+        commandKey: 'archive',
+        gateIds: ['garch'],
+        exitCode: 0,
+        outputTail:
+          '[PASS] archives 移動確認 (G-ARCHIVE-CHECK-001)\n=== archive gate: PASS ===\n',
+        status: 'pass',
+      },
+    ];
+    assert.equal(
+      evaluateGateEvidence('orchestrator', 'garch', emptyCtx({ shellRuns: passRuns })),
+      'pass',
+    );
+    assert.equal(resolveGateExecution(execCtx({ shellRuns: passRuns })).garch, 'done');
+
+    const failRuns = [
+      {
+        command: 'workflow-gate.sh archive',
+        commandKey: 'archive',
+        gateIds: ['garch'],
+        exitCode: 1,
+        outputTail:
+          '[FAIL] archives (G-ARCHIVE-CHECK-001)\n=== archive gate: FAIL ===\n',
+        status: 'fail',
+      },
+    ];
+    assert.equal(
+      evaluateGateEvidence('orchestrator', 'garch', emptyCtx({ shellRuns: failRuns })),
+      'fail',
+    );
+  });
+
+  it('stale step5/step6 envelopes do not promote envelope maxStep', () => {
+    let maxStep = 0;
+    for (const step of [1, 4, 5, 6]) {
+      maxStep = promoteEnvelopeMaxStep(maxStep, step);
+    }
+    assert.equal(maxStep, 4);
+    assert.equal(promoteEnvelopeMaxStep(4, 6), 4);
+    assert.equal(promoteEnvelopeMaxStep(0, 6), 0);
+    assert.equal(promoteEnvelopeMaxStep(2, 3), 3);
   });
 });

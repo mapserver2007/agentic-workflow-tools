@@ -25,7 +25,7 @@ import {
   isValidCampaignSlug,
 } from './campaigns';
 import { loadEvidenceContext, type LoadedEvidence } from './evidenceContext';
-import { latchDoneExecution } from './latchDone';
+import { latchDoneExecution, refreshCurrentGateExecution } from './latchDone';
 import { ORCH_CATALOG } from './catalogs';
 import type { EvidenceContext } from './gateEvidence';
 
@@ -339,15 +339,20 @@ export class FlowLogStore {
       );
     }
 
-    const rawExecution =
-      latest.gateExecution ??
-      this.recomputeGateExecution(
-        latest,
-        stream,
-        catalogs,
-        primarySessionId || '',
-        loaded,
-      );
+    const currentExecution = loaded
+      ? this.recomputeGateExecution(
+          latest,
+          stream,
+          catalogs,
+          primarySessionId || '',
+          loaded,
+        )
+      : null;
+    const rawExecution = latest.gateExecution
+      ? currentExecution
+        ? refreshCurrentGateExecution(latest.gateExecution, currentExecution, 'wait5')
+        : { ...latest.gateExecution }
+      : (currentExecution ?? {});
     const gateExecution = latchDoneExecution(entries, rawExecution, campaignRaw || campaign);
 
     return {
@@ -366,6 +371,7 @@ export class FlowLogStore {
       selectedCampaignSlug,
       restoredFromLog: true,
       followMode: 'follow',
+      reviewGroupProgress: loaded?.reviewGroupProgress ?? undefined,
     };
   }
 
@@ -403,6 +409,7 @@ export class FlowLogStore {
       step1Acked: evCtx.step1Acked,
       analysisDepth: evCtx.analysisDepth,
       subagentRuns: evCtx.subagentRuns,
+      reviewStarts: evCtx.reviewStarts,
       campaignSlug,
       hasReport: loaded?.hasReport ?? (!!campaignSlug && campaignSlug !== ''),
       hasTracker: loaded?.hasTracker ?? false,

@@ -52,18 +52,10 @@ export const ORCH_CATALOG: PhaseDef[] = [
   },
   {
     id: 's5', label: '⑤ PR レビュー', short: 'S5', gates: [
-      { id: 'rev-go', name: 'レビュー開始確認', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'review-go-check' },
       { id: 'devin', name: 'PR作成依頼', type: '委譲', skill: 'devin-create-pr', prompt: 'create-pr' },
       { id: 'url', name: 'PR URL 待ち', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'pr-url-wait' },
-      { id: 'acr1', name: 'レビュー方式選択', type: '委譲', skill: 'agent-code-review', prompt: 'mode-select' },
-      { id: 'acr2', name: '自動レビュー待ち', type: '委譲', skill: 'agent-code-review', prompt: 'wait-autoreview' },
-      { id: 'acr3', name: '指摘の取得', type: '委譲', skill: 'agent-code-review', prompt: 'fetch-comments' },
-      { id: 'acr4', name: '指摘の妥当性確認', type: '委譲', skill: 'agent-code-review', prompt: 'verify-findings' },
-      { id: 'acr56', name: '指摘への対応確認', type: 'STOP', skill: 'agent-code-review', prompt: 'approval-loop' },
-      { id: 'post', name: '修正後の再テスト', type: '自動', skill: 'quality-gate', prompt: 'verify' },
+      { id: 'review', name: 'PRレビュー検証', type: '委譲', skill: 'workflow-orchestrator', prompt: 'review-skill' },
       { id: 'po5', name: 'PO 完了承認', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'po-approval-5' },
-      { id: 'acr7', name: 'レビュー報告書', type: '委譲', skill: 'agent-code-review', prompt: 'review-report' },
-      { id: 'g5', name: 'レビュー工程の確認', type: '自動', skill: 'session-handover', prompt: 'step5' },
       { id: 'g6', name: '完了工程の確認', type: '自動', skill: 'session-handover', prompt: 'step6' },
     ],
   },
@@ -176,8 +168,10 @@ export const GOTCHAS_CATALOG: PhaseDef[] = [
   },
 ];
 
-const ORCH_SKIP = ['adr', 'adr3', 'ggen', 'g5'];
-const MDOCS_SKIP = ['md-qg', 'md-devin'];
+/** Hidden in UI: advisory / internal orchestrator steps (contracts unchanged). */
+const ORCH_SKIP = ['pre-arch', 'pre-warn', 'adr', 'adr3', 'ggen', 'devin', 'url', 'mdoc6', 'move', 'gotcha'];
+const MDOCS_SKIP = ['md-pre', 'md-qg', 'md-devin'];
+const GOTCHAS_SKIP = ['gt-pre'];
 
 export function buildCatalogs(): Record<WorkflowId, WorkflowMeta> {
   return {
@@ -197,9 +191,21 @@ export function buildCatalogs(): Record<WorkflowId, WorkflowMeta> {
       id: 'gotchas',
       label: 'maintenance-gotchas-workflow',
       catalog: GOTCHAS_CATALOG,
-      skip: [],
+      skip: GOTCHAS_SKIP,
     },
   };
+}
+
+/**
+ * Envelope-derived maxStep is capped at Step ④.
+ * S5 / S6 have no `--stepN.md` envelope; leftover step5/step6 files must not promote.
+ */
+export const ORCH_ENVELOPE_MAX_STEP = 4;
+
+/** Promote maxStep from an observed artifact step, ignoring S5/S6 envelopes. */
+export function promoteEnvelopeMaxStep(current: number, step: number | null): number {
+  if (step == null || step < 1 || step > ORCH_ENVELOPE_MAX_STEP) return current;
+  return Math.max(current, step);
 }
 
 /** Map skill-kit step envelope N → orchestrator phase ids completed before active step. */
@@ -212,6 +218,7 @@ export const ORCH_STEP_PHASES: Record<number, string[]> = {
   6: ['pre', 's1', 's2', 's3', 's4', 's5'],
 };
 
+/** Envelope-boundary defaults. Steps ①/② overlay via resolveStep1/2Tip; ③/④ via resolveImplTestPhase; ⑤/⑥ via resolveReviewPhase. */
 export const ORCH_STEP_ACTIVE: Record<number, { phase: string; gate: string; wait?: boolean }> = {
   1: { phase: '① 調査・分析', gate: 'exit1' },
   2: { phase: '② レポート作成', gate: 'po2', wait: true },

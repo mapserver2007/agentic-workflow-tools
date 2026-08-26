@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { readPathConfig } from './detect';
+import { inferOrchestratorMention } from './orchestratorBootstrap';
 import type { SessionListItem } from './types';
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -266,10 +267,8 @@ function parseFrontMatterSimple(text: string): Record<string, string> {
   return out;
 }
 
-const ORCHESTRATOR_SKILL_RE = /\/workflow-orchestrator\b/;
-
 /**
- * Scan early turns.jsonl prompts for `/workflow-orchestrator`.
+ * Scan early turns.jsonl (then progress.jsonl) for `workflow-orchestrator`.
  * Used only for Step ① bootstrap when flow log is empty and reports are not ready.
  */
 export async function inferOrchestratorFromTurns(
@@ -280,24 +279,12 @@ export async function inferOrchestratorFromTurns(
 
   const paths = readPathConfig();
   const turnsUri = vscode.Uri.joinPath(root, paths.sessionDir, `${sessionId}.turns.jsonl`);
-  const text = await readText(turnsUri);
-  if (!text) return { matched: false };
-
-  const lines = text.split(/\r?\n/).filter((l) => l.trim()).slice(0, 40);
-  for (const line of lines) {
-    let blob = line;
-    try {
-      const obj = JSON.parse(line) as Record<string, unknown>;
-      blob = JSON.stringify(obj);
-    } catch {
-      /* raw line */
-    }
-    if (ORCHESTRATOR_SKILL_RE.test(blob)) {
-      return {
-        matched: true,
-        hint: vscode.workspace.asRelativePath(turnsUri),
-      };
-    }
-  }
-  return { matched: false };
+  const progressUri = vscode.Uri.joinPath(root, paths.sessionDir, `${sessionId}.progress.jsonl`);
+  const [turnsText, progressText] = await Promise.all([readText(turnsUri), readText(progressUri)]);
+  return inferOrchestratorMention({
+    turnsText,
+    progressText,
+    turnsHint: vscode.workspace.asRelativePath(turnsUri),
+    progressHint: vscode.workspace.asRelativePath(progressUri),
+  });
 }

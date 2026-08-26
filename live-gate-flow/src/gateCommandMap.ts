@@ -42,7 +42,7 @@ export function gatesForCommand(cmd: string): string[] {
       case 'step4':
         return ['g4e', 'g4r', 'rec4'];
       case 'step5':
-        return ['g5'];
+        return ['wait5'];
       case 'step6':
         return ['g6'];
       case 'archive':
@@ -53,7 +53,7 @@ export function gatesForCommand(cmd: string): string[] {
         return [];
     }
   }
-  if (inv.sub === 'verify') return ['g4v', 'post'];
+  if (inv.sub === 'verify') return ['g4v'];
   if (inv.sub === 'gen') return ['ggen'];
   return [];
 }

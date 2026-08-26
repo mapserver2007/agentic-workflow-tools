@@ -93,6 +93,7 @@ function toEvidenceContext(ctx: GateExecutionContext): EvidenceContext {
     step1Acked: ctx.step1Acked,
     analysisDepth: ctx.analysisDepth,
     subagentRuns: ctx.subagentRuns,
+    reviewStarts: ctx.reviewStarts,
   };
 }
 

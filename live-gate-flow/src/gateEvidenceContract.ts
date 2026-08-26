@@ -92,6 +92,10 @@ export interface NeverAutoSpec {
   class: 'neverAuto';
 }
 
+export interface ReviewStartSpec {
+  class: 'reviewStart';
+}
+
 /**
  * Subagent work-gate contract: DONE only on successful stop(s).
  * start-only → none (PROGRESS via progressGates); failed stop → fail.
@@ -114,6 +118,7 @@ export type EvidenceAtom =
   | StopFieldSpec
   | MoveSpec
   | NeverAutoSpec
+  | ReviewStartSpec
   | SubagentRunSpec;
 
 export type EvidenceRule =
@@ -148,6 +153,8 @@ const REPORT_SECTIONS = [
 ];
 
 const G4R_CHECKS = ['実装完了', 'テスト完了', 'コードゲート通過'];
+/** Step ⑤ boundary exit — same label as CHK6 item 4 (reports SoT). */
+const REVIEW_EXIT_CHECKS = ['PRレビュー検証完了'];
 const CHK6_CHECKS = [
   '実装完了',
   'テスト完了',
@@ -394,26 +401,42 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
     requireStatus: 'complete',
     requireKeys: ['gate_results', 'test_summary', 'advisory_loop_count'],
   },
-  wait5: { class: 'neverAuto' },
-
-  // Step ⑤
-  'rev-go': { class: 'neverAuto' },
-  devin: { class: 'neverAuto' },
-  url: { class: 'neverAuto' },
-  acr1: { class: 'neverAuto' },
-  acr2: { class: 'neverAuto' },
-  acr3: { class: 'neverAuto' },
-  acr4: { class: 'neverAuto' },
-  acr56: { class: 'neverAuto' },
-  post: {
-    class: 'shellBanner',
-    command: 'verify',
-    exitZeroPass: true,
-    failBanner: 'FAIL: bin/quality-gate verify',
+  // Step ④→⑤ boundary + Step ⑤ orchestrator boundaries only.
+  // Exit evidence (report check or tracker review approval) completes the
+  // black-box review; neverAuto keeps evidence at none until then (tip PROGRESS).
+  wait5: {
+    class: 'anyOf',
+    rules: [
+      { class: 'neverAuto' },
+      { class: 'reportChecks', requireChecked: REVIEW_EXIT_CHECKS },
+      { class: 'trackerText', reviewApproval: true },
+      { class: 'reviewStart' },
+    ],
+  },
+  devin: {
+    class: 'anyOf',
+    rules: [
+      { class: 'neverAuto' },
+      { class: 'reportChecks', requireChecked: REVIEW_EXIT_CHECKS },
+      { class: 'trackerText', reviewApproval: true },
+    ],
+  },
+  url: {
+    class: 'anyOf',
+    rules: [
+      { class: 'neverAuto' },
+      { class: 'reportChecks', requireChecked: REVIEW_EXIT_CHECKS },
+      { class: 'trackerText', reviewApproval: true },
+    ],
+  },
+  review: {
+    class: 'anyOf',
+    rules: [
+      { class: 'reportChecks', requireChecked: REVIEW_EXIT_CHECKS },
+      { class: 'trackerText', reviewApproval: true },
+    ],
   },
   po5: { class: 'stopField', po5Approval: true },
-  acr7: { class: 'neverAuto' },
-  g5: { class: 'neverAuto' },
   g6: {
     class: 'anyOf',
     rules: [

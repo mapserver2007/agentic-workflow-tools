@@ -15,6 +15,7 @@ import {
   type TrackerTextSpec,
 } from './gateEvidenceContract';
 import { isSubagentFailStatus, isSubagentSuccessStop } from './subagentAttribution';
+import type { ProgressReviewStart } from './progressParse';
 import type { GateExecutionStatus, WorkflowId } from './types';
 
 export type EvidenceVerdict = 'pass' | 'fail' | 'none';
@@ -27,6 +28,7 @@ export type EvidenceSourceKind =
   | 'stop'
   | 'move'
   | 'manual'
+  | 'progress'
   | 'composite'
   | 'subagent';
 
@@ -85,6 +87,8 @@ export interface EvidenceContext {
   analysisDepth?: string;
   /** Subagent start/stop runs for subagentRun contracts. */
   subagentRuns?: EvidenceSubagentRun[];
+  /** Campaign-filtered review_start events for the wait5 boundary contract. */
+  reviewStarts?: ProgressReviewStart[];
 }
 
 function asLower(value: string | undefined): string {
@@ -182,12 +186,9 @@ function findArtifact(
   ctx: EvidenceContext,
   suffix: string,
 ): ArtifactFrontMatter | undefined {
-  const exact = ctx.campaignSlug ? `${ctx.campaignSlug}--${suffix}` : '';
-  return ctx.artifacts.find((a) => {
-    if (exact) return a.basename === exact;
-    // No campaign: require `--{suffix}` so step1.md ≠ step1-normalize.md
-    return a.basename.endsWith(`--${suffix}`);
-  });
+  if (!ctx.campaignSlug) return undefined;
+  const exact = `${ctx.campaignSlug}--${suffix}`;
+  return ctx.artifacts.find((a) => a.basename === exact);
 }
 
 function explainArtifactFm(spec: ArtifactFmSpec, ctx: EvidenceContext): EvidenceTrace {
@@ -690,6 +691,29 @@ function explainNeverAuto(): EvidenceTrace {
   };
 }
 
+/** `review_start` proves the Step④→⑤ review GO boundary, not review completion. */
+export function explainReviewStart(ctx: EvidenceContext): EvidenceTrace {
+  const starts = ctx.reviewStarts ?? [];
+  const latest = starts[starts.length - 1];
+  if (starts.length > 0) {
+    return {
+      verdict: 'pass',
+      source: 'progress',
+      ref: 'review_start',
+      requirement: 'review_start',
+      reason: `PASS — review_start 検出 (${starts.length} 件)`,
+      at: latest?.at,
+    };
+  }
+  return {
+    verdict: 'none',
+    source: 'progress',
+    ref: 'review_start',
+    requirement: 'review_start',
+    reason: '未達 — campaign-scoped review_start 未検出',
+  };
+}
+
 function sortPassFirst(traces: EvidenceTrace[]): EvidenceTrace[] {
   return [...traces].sort((a, b) => {
     const rank = (v: EvidenceVerdict) => (v === 'pass' ? 0 : v === 'fail' ? 1 : 2);
@@ -765,6 +789,8 @@ function evalAtom(rule: EvidenceRule, ctx: EvidenceContext): AtomResult {
       return leafResult(explainSubagentRun(rule, ctx));
     case 'neverAuto':
       return leafResult(explainNeverAuto());
+    case 'reviewStart':
+      return leafResult(explainReviewStart(ctx));
     default:
       return leafResult({
         verdict: 'none',

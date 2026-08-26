@@ -11,6 +11,7 @@ import {
   isBootstrapSlug,
   listCampaigns,
   makeBootstrapSlug,
+  resolveBootstrapHandoffSlug,
   resolveCampaignSlugForFollow,
 } from './campaigns';
 import { inferOrchestratorFromTurns, resolveCampaignSlug } from './sessions';
@@ -121,15 +122,24 @@ export class GateStateStore {
     await this.context?.workspaceState.update(FOLLOW_MODE_KEY, mode);
   }
 
-  /** Clear selection if saved slug is missing from current campaign list. */
+  /** Clear or hand off selection if saved slug is missing from current campaign list. */
   private async resolveSelection(campaigns: CampaignListItem[]): Promise<void> {
-    if (
-      this.selectedCampaignSlug &&
-      !campaigns.some((c) => c.slug === this.selectedCampaignSlug)
-    ) {
-      await this.persistCampaignSlug(null);
-      this.primarySessionId = null;
+    const saved = this.selectedCampaignSlug;
+    if (!saved || campaigns.some((c) => c.slug === saved)) return;
+
+    if (isBootstrapSlug(saved)) {
+      const next = await resolveBootstrapHandoffSlug(
+        saved,
+        campaigns.map((c) => c.slug),
+      );
+      if (next) {
+        await this.persistCampaignSlug(next);
+        return;
+      }
     }
+
+    await this.persistCampaignSlug(null);
+    this.primarySessionId = null;
   }
 
   private emptyState(campaigns: CampaignListItem[]): ExtensionStatePayload {

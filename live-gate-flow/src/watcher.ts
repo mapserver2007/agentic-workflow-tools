@@ -38,6 +38,7 @@ export class SkillKitWatcher implements vscode.Disposable {
       `${paths.sessionDir}/*.json`,
       `${paths.sessionDir}/*.turns.jsonl`,
       `${paths.trackingDir}/tracker-*.md`,
+      paths.reviewsGlob,
     ];
 
     for (const pattern of patterns) {

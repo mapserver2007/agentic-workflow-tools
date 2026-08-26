@@ -24,6 +24,7 @@ import {
   progressLogMtime,
 } from './progressLog';
 import { MAX_DETAIL_EVENTS, mergeDetailEvents, buildEvidenceEvents } from './evidenceRows';
+import { buildReviewGroupDetailEvents, reviewCacheStamp } from './reviewReport';
 import type { StreamEvent, WorkflowId, WorkflowMeta } from './types';
 
 export {
@@ -77,13 +78,30 @@ export async function loadMergedEvidenceContext(
   const merged = mergeProgressBits({
     shells: shellLists,
     subagents: progressLists.map((p) => p.subagents),
+    reviewStarts: progressLists.map((p) => p.reviewStarts ?? []),
+    reviewActivity: progressLists.map((p) => p.reviewActivity ?? []),
+    campaignSlug: evidenceSlug || undefined,
+    hasReviewReport: base.hasReviewReport,
   });
 
   let maxProgressM = 0;
   for (const id of members) {
     maxProgressM = Math.max(maxProgressM, await progressLogMtime(id));
   }
-  const stamp = `${campaignSlug}|${maxProgressM}|${members.join(',')}|${base.artifactBasenames.join(',')}`;
+  // Report / tracker are valid DONE evidence for boundary gates. Include their
+  // stamps so a checklist or approval edit invalidates the merged cache even
+  // when no artifact or progress log changed.
+  // Member progress mtime (incl. secondary-session review_start) is in maxProgressM.
+  const stamp = [
+    campaignSlug,
+    maxProgressM,
+    members.join(','),
+    base.artifactBasenames.join(','),
+    base.hasReport,
+    base.reportMtime,
+    base.trackerMtime,
+    reviewCacheStamp(base.hasReviewReport, base.reviewReportMtime),
+  ].join('|');
   const cacheKey = campaignSlug;
   const cached = mergeCache.get(cacheKey);
   if (cached && cached.stamp === stamp) {
@@ -95,6 +113,7 @@ export async function loadMergedEvidenceContext(
     campaignSlug: evidenceSlug || base.context.campaignSlug,
     shellRuns: merged.shellRuns,
     subagentRuns: merged.subagentRuns,
+    reviewStarts: merged.reviewStarts,
   };
 
   const loaded: LoadedEvidence = {
@@ -115,6 +134,8 @@ export async function loadMergedEvidenceContext(
         status: r.status,
         durationMs: r.durationMs,
       })),
+      reviewStarts: merged.reviewStarts,
+      reviewActivity: merged.reviewActivity,
     },
   };
 
@@ -141,7 +162,10 @@ export async function loadMergedDetailEvents(
     members.map((id) => loadDetailEvents(id, tipGateId, workflowId)),
   );
   const progressEvents = dedupeDetailEvents(lists.flat());
-  const evidenceEvents = buildEvidenceEvents(workflowId, wfMeta, loaded.context);
+  const evidenceEvents = [
+    ...buildEvidenceEvents(workflowId, wfMeta, loaded.context),
+    ...buildReviewGroupDetailEvents(loaded.reviewGroupProgress),
+  ];
   const merged = mergeDetailEvents(progressEvents, evidenceEvents);
   return merged.length > MAX_DETAIL_EVENTS
     ? merged.slice(merged.length - MAX_DETAIL_EVENTS)
