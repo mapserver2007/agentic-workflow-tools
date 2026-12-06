@@ -116,7 +116,7 @@ function resolveStep4Tip(opts: ImplTestPhaseInput): {
   return running(next);
 }
 
-/** True when a shell run is quality-gate / verify (g4v PROGRESS). */
+/** True when a shell run is quality-gate / foundation-gate / verify (g4v PROGRESS). */
 export function hasQualityGateProgress(
   shellRuns: Array<{ command: string; commandKey: string | null; gateIds: string[] }>,
 ): boolean {
@@ -124,7 +124,10 @@ export function hasQualityGateProgress(
     (r) =>
       r.gateIds.includes('g4v') ||
       r.commandKey === 'verify' ||
-      /quality-gate/.test(r.command),
+      r.commandKey === 'foundation-self' ||
+      r.commandKey === 'step5' ||
+      /quality-gate/.test(r.command) ||
+      /foundation-gate/.test(r.command),
   );
 }
 

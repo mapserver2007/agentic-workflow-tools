@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import {
+  isStep1ExitReady,
   type ArtifactFrontMatter,
   type EvidenceContext,
   type ShellRunEvidence,
@@ -132,11 +133,6 @@ function isExactStep1Envelope(name: string): boolean {
 function parseStepFromArtifact(fsPath: string): number | null {
   const m = /--step(\d+)(?:-(?:normalize|depth-triage))?\.md$/i.exec(path.basename(fsPath));
   return m ? Number(m[1]) : null;
-}
-
-function truthyAck(value: string | undefined): boolean {
-  if (!value) return false;
-  return /^(true|yes|y|1|acked|done|complete)$/i.test(value.trim());
 }
 
 function isApprovalApproved(status: string | undefined): boolean {
@@ -292,20 +288,21 @@ export async function loadEvidenceContext(
     maxStep = hasReport ? 2 : campaignSlug && artifacts.length ? 1 : 0;
   }
 
-  let hasRequirementsAck = false;
+  let step1Ready = false;
   if (campaignSlug) {
     const prefix = `${campaignSlug}--`;
     for (const art of artifacts) {
       if (!art.basename.startsWith(prefix) || !isExactStep1Envelope(art.basename)) continue;
-      if (truthyAck(art.fm.requirements_ack) || truthyAck(art.fm.requirementsAck)) {
-        hasRequirementsAck = true;
+      if (isStep1ExitReady(art.fm)) {
+        step1Ready = true;
         break;
       }
     }
   }
 
   const po2Approved = isApprovalApproved(step2ApprovalStatus) || maxStep >= 3;
-  const step1Acked = hasRequirementsAck || maxStep >= 2;
+  // Later envelopes prove Step① closed even when the digest field is absent.
+  const step1Acked = step1Ready || maxStep >= 2;
 
   let trackerText: string | undefined;
   let hasTracker = false;

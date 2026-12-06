@@ -109,6 +109,50 @@ function isEmptyBlocking(value: string | undefined): boolean {
   return false;
 }
 
+const REQUIREMENTS_DIGEST_RE = /^[0-9a-f]{64}$/i;
+
+/**
+ * Step① complete digest contract.
+ * `requirements_ack` is optional legacy: when present it must be acknowledged
+ * and equal `requirements_digest`. A digest-only envelope is ready.
+ */
+export function isRequirementsDigestReady(fm: Record<string, string>): boolean {
+  const digest = (fm.requirements_digest ?? '').trim();
+  if (!REQUIREMENTS_DIGEST_RE.test(digest)) return false;
+  const status = (fm['requirements_ack.status'] ?? '').trim();
+  const ackDigest = (fm['requirements_ack.digest'] ?? '').trim();
+  const scalar = (fm.requirements_ack ?? '').trim();
+  if (status === '' && ackDigest === '' && scalar === '') return true;
+  if (status.toLowerCase() !== 'acknowledged') return false;
+  if (!REQUIREMENTS_DIGEST_RE.test(ackDigest)) return false;
+  return ackDigest.toLowerCase() === digest.toLowerCase();
+}
+
+/** Artifact-only Step① exit (no later-step bypass). */
+export function isStep1ExitReady(fm: Record<string, string>): boolean {
+  if ((fm.status ?? '').toLowerCase() !== 'complete') return false;
+  for (const key of [
+    'gate_result',
+    'requirement_gate',
+    'spec_consistency_gate',
+    'feasibility_gate',
+  ]) {
+    if ((fm[key] ?? '').toUpperCase() !== 'PASS') return false;
+  }
+  if ((fm.acceptance_criteria_status ?? '').toLowerCase() !== 'complete') return false;
+  if (!isEmptyBlocking(fm.blocking_open_issues)) return false;
+  return isRequirementsDigestReady(fm);
+}
+
+/** Incomplete exit that is waiting on the user (missing answers), not on digest alone. */
+export function step1ExitNeedsUser(fm: Record<string, string>): boolean {
+  if (isStep1ExitReady(fm)) return false;
+  if ((fm.gate_result ?? '').toUpperCase() === 'INCOMPLETE') return true;
+  const blocking = (fm.blocking_open_issues ?? '').trim();
+  if (!blocking) return false;
+  return !isEmptyBlocking(blocking);
+}
+
 /** Coarse shell pass/fail from output_tail + exit_code (drawer / stream). */
 export function resolveShellRunStatus(opts: {
   exitCode?: number;
@@ -173,6 +217,11 @@ function describeArtifactRequirement(spec: ArtifactFmSpec): string {
   }
   if (spec.requireKeys?.length) parts.push(`keys=${spec.requireKeys.join(',')}`);
   if (spec.requireEmptyBlocking) parts.push('blocking_open_issues=[]');
+  if (spec.requireDigest) parts.push('requirements_digest');
+  if (spec.requireYamlInt) {
+    for (const [k, v] of Object.entries(spec.requireYamlInt)) parts.push(`${k}:int=${v}`);
+  }
+  if (spec.requireExactKeys?.length) parts.push(`exact=${spec.requireExactKeys.join(',')}`);
   if (spec.requireAck) parts.push('requirements_ack');
   return parts.join(', ');
 }
@@ -263,6 +312,41 @@ function explainArtifactFm(spec: ArtifactFmSpec, ctx: EvidenceContext): Evidence
       failed.push(`blocking_open_issues=${fm.blocking_open_issues || '(empty)'}`);
     } else {
       matched.push('blocking_open_issues=[]');
+    }
+  }
+  if (spec.requireDigest) {
+    if (ctx.step1Acked || isRequirementsDigestReady(fm)) {
+      matched.push('requirements_digest');
+    } else {
+      failed.push('requirements_digest missing or legacy requirements_ack mismatch');
+    }
+  }
+  if (spec.requireYamlInt) {
+    for (const [k, expected] of Object.entries(spec.requireYamlInt)) {
+      const actual = fm[k] ?? '';
+      const yaml = fm[`${k}.__yaml`] ?? '';
+      if (actual !== String(expected) || yaml !== 'int') {
+        failed.push(`${k}=${actual || '(empty)'} yaml=${yaml || '(none)'} (want int ${expected})`);
+      } else {
+        matched.push(`${k}:int=${actual}`);
+      }
+    }
+  }
+  if (spec.requireExactKeys?.length) {
+    const parents = new Set(
+      spec.requireExactKeys
+        .map((k) => k.slice(0, k.lastIndexOf('.')))
+        .filter((p) => p.length > 0),
+    );
+    const actual = Object.keys(fm)
+      .filter((k) => !k.endsWith('.__yaml'))
+      .filter((k) => [...parents].some((p) => k.startsWith(`${p}.`)))
+      .sort();
+    const want = [...spec.requireExactKeys].sort();
+    if (actual.join('\0') !== want.join('\0')) {
+      failed.push(`exact keys want ${want.join(',')} got ${actual.join(',') || '(none)'}`);
+    } else {
+      matched.push(`exact=${want.join(',')}`);
     }
   }
   if (spec.requireAck) {

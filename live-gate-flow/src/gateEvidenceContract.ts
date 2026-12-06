@@ -20,7 +20,9 @@ export type ShellCommandKey =
   | 'archive'
   | 'adr'
   | 'verify'
-  | 'gen';
+  | 'gen'
+  | 'review-start'
+  | 'foundation-self';
 
 export interface ShellBannerSpec {
   class: 'shellBanner';
@@ -50,7 +52,20 @@ export interface ArtifactFmSpec {
   requireOneOf?: Record<string, string[]>;
   /** FM key must match this regex (full string). */
   requireMatch?: Record<string, string>;
-  /** Nested/flat ack keys that must be truthy acknowledged. */
+  /**
+   * Step① complete: `requirements_digest` is 64-hex SHA-256.
+   * Legacy `requirements_ack`, when present, must be acknowledged and match the digest.
+   * Absence of `requirements_ack` is valid. `ctx.step1Acked` (later step) also satisfies this.
+   */
+  requireDigest?: boolean;
+  /** Dotted FM keys that must be unquoted YAML integers (quoted `"0"` does not match). */
+  requireYamlInt?: Record<string, number>;
+  /**
+   * Dotted keys under the same parents must be exactly this set.
+   * `__yaml` bookkeeping keys are ignored.
+   */
+  requireExactKeys?: string[];
+  /** Legacy ack flag. New Step① contracts use requireDigest. */
   requireAck?: boolean;
   /** blocking_open_issues must be empty list (`[]` / empty). */
   requireEmptyBlocking?: boolean;
@@ -225,11 +240,17 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
   exit1: {
     class: 'artifactFm',
     suffix: 'step1.md',
-    requireEq: { gate_result: 'PASS' },
+    requireStatus: 'complete',
+    requireEq: {
+      gate_result: 'PASS',
+      requirement_gate: 'PASS',
+      spec_consistency_gate: 'PASS',
+      feasibility_gate: 'PASS',
+      acceptance_criteria_status: 'complete',
+    },
     requireEmptyBlocking: true,
-    requireAck: true,
+    requireDigest: true,
   },
-  ticket: { class: 'neverAuto' },
   adr: { class: 'neverAuto' },
   's1-env': {
     class: 'anyOf',
@@ -250,8 +271,9 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
           requirement_gate: 'PASS',
           spec_consistency_gate: 'PASS',
           feasibility_gate: 'PASS',
+          acceptance_criteria_status: 'complete',
         },
-        requireAck: true,
+        requireDigest: true,
       },
     ],
   },
@@ -297,9 +319,7 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
   po2: { class: 'stopField', po2Approval: true },
 
   // Step ③
-  bound: { class: 'neverAuto' },
   adr3: { class: 'neverAuto' },
-  mdocs: { class: 'neverAuto' },
   impl3: {
     class: 'subagentRun',
     gateId: 'impl3',
@@ -309,7 +329,13 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
     class: 'artifactFm',
     suffix: 'step3.md',
     requireStatus: 'complete',
-    requireKeys: ['changed_files', 'base_commit_sha', 'impl_summary', 'adr_needed'],
+    requireKeys: [
+      'changed_files',
+      'untracked_files',
+      'base_commit_sha',
+      'impl_summary',
+      'adr_needed',
+    ],
   },
 
   // Step ④
@@ -356,37 +382,37 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
       },
       {
         class: 'shellBanner',
+        command: 'foundation-self',
+        exitZeroPass: true,
+        failBanner: 'FAIL: bin/foundation-gate self',
+      },
+      {
+        class: 'shellBanner',
         command: 'step4',
         passBanner: '=== quality-gate verify ===',
         failBanner: 'FAIL: bin/quality-gate verify',
       },
       {
-        class: 'anyOf',
-        rules: [
-          {
-            class: 'artifactFm',
-            suffix: 'step4.md',
-            requireStatus: 'complete',
-            requireEq: {
-              'gate_results.G-BUILD': 'PASS',
-              'gate_results.G-LINT': 'PASS',
-              'gate_results.G-TEST': 'PASS',
-            },
-            requireOneOf: {
-              'gate_results.G-GEN': ['PASS', 'SKIP'],
-            },
-          },
-          {
-            class: 'artifactFm',
-            suffix: 'step4.md',
-            requireStatus: 'complete',
-            requireEq: {
-              'gate_results.build': '0',
-              'gate_results.lint': '0',
-              'gate_results.test': '0',
-              'gate_results.gen': '0',
-            },
-          },
+        class: 'shellBanner',
+        command: 'step4',
+        passBanner: '--- code gate (foundation profile: bin/foundation-gate self) ---',
+        failBanner: 'FAIL: bin/foundation-gate self',
+      },
+      {
+        class: 'artifactFm',
+        suffix: 'step4.md',
+        requireStatus: 'complete',
+        requireYamlInt: {
+          'gate_results.gen': 0,
+          'gate_results.build': 0,
+          'gate_results.lint': 0,
+          'gate_results.test': 0,
+        },
+        requireExactKeys: [
+          'gate_results.gen',
+          'gate_results.build',
+          'gate_results.lint',
+          'gate_results.test',
         ],
       },
     ],
@@ -411,6 +437,11 @@ export const ORCH_EVIDENCE: Record<string, EvidenceRule> = {
       { class: 'reportChecks', requireChecked: REVIEW_EXIT_CHECKS },
       { class: 'trackerText', reviewApproval: true },
       { class: 'reviewStart' },
+      {
+        class: 'shellBanner',
+        command: 'review-start',
+        exitZeroPass: true,
+      },
     ],
   },
   devin: {
@@ -539,7 +570,7 @@ export function evidenceRuleFor(
 export function shellCommandKey(cmd: string): ShellCommandKey | null {
   const inv = scriptSubcommand(cmd);
   if (!inv) return null;
-  if (inv.kind === 'workflow') {
+    if (inv.kind === 'workflow') {
     const allowed: ShellCommandKey[] = [
       'session-start',
       'step2-report',
@@ -551,8 +582,12 @@ export function shellCommandKey(cmd: string): ShellCommandKey | null {
       'step6',
       'archive',
       'adr',
+      'review-start',
     ];
     return (allowed as string[]).includes(inv.sub) ? (inv.sub as ShellCommandKey) : null;
+  }
+  if (inv.kind === 'foundation') {
+    return inv.sub === 'self' ? 'foundation-self' : null;
   }
   if (inv.sub === 'verify') return 'verify';
   if (inv.sub === 'gen') return 'gen';

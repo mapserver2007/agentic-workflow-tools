@@ -175,6 +175,12 @@ describe('hasQualityGateProgress / hasG4eShellProgress', () => {
     );
     assert.equal(
       hasQualityGateProgress([
+        { command: 'bin/foundation-gate self', commandKey: 'foundation-self', gateIds: ['g4v'] },
+      ]),
+      true,
+    );
+    assert.equal(
+      hasQualityGateProgress([
         { command: 'echo hi', commandKey: null, gateIds: [] },
       ]),
       false,

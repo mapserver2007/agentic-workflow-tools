@@ -36,6 +36,7 @@ const orphanStep3 = {
   fm: {
     status: 'complete',
     changed_files: 'src/example.ts',
+    untracked_files: '[]',
     base_commit_sha: 'abc123',
     impl_summary: 'implemented',
     adr_needed: 'no',

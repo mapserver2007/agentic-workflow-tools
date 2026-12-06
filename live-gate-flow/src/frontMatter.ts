@@ -3,6 +3,19 @@
  * Nested indent → dotted keys; empty-value keys may own block lists or mappings.
  */
 
+/**
+ * Unquoted canonical integer vs everything else (quoted `"0"`, `PASS`, floats).
+ * Kit step4 `gate_results` accepts only YAML integers, never the string `"0"`.
+ */
+function classifyScalar(raw: string): { value: string; yaml: 'int' | 'str' } {
+  const trimmed = raw.trim();
+  if (/^(?:0|-?[1-9]\d*)$/.test(trimmed)) {
+    return { value: trimmed, yaml: 'int' };
+  }
+  const value = trimmed.replace(/^["']|["']$/g, '').trim();
+  return { value, yaml: 'str' };
+}
+
 /** Parse YAML-ish front matter (nested indent → dotted keys). */
 export function parseFrontMatter(text: string): Record<string, string> {
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
@@ -27,9 +40,11 @@ export function parseFrontMatter(text: string): Record<string, string> {
     if (nested && nestedParent) {
       pendingListKey = null;
       const key = nested[1];
-      const val = nested[2].replace(/^["']|["']$/g, '').trim();
-      (maps[nestedParent] ??= []).push(`${key}=${val}`);
-      out[`${nestedParent}.${key}`] = val;
+      const scalar = classifyScalar(nested[2]);
+      (maps[nestedParent] ??= []).push(`${key}=${scalar.value}`);
+      const dotted = `${nestedParent}.${key}`;
+      out[dotted] = scalar.value;
+      out[`${dotted}.__yaml`] = scalar.yaml;
       continue;
     }
     // Top-level only — indented lines must not overwrite flat keys like `status`.

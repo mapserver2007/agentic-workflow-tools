@@ -6,7 +6,7 @@
  */
 function findScriptInvocation(
   cmd: string,
-): { kind: 'workflow' | 'quality'; sub: string } | null {
+): { kind: 'workflow' | 'quality' | 'foundation'; sub: string } | null {
   const unquoted = cmd.replace(/'[^']*'|"[^"]*"/g, (m) => ' '.repeat(m.length));
   const segments = unquoted.split(/\s*(?:&&|\|\||[;|])\s*/);
   for (const seg of segments) {
@@ -20,6 +20,9 @@ function findScriptInvocation(
     if (/(?:^|\/)(?:bin\/)?quality-gate(?:\.sh)?$/.test(lead) || /quality-gate(?:\.sh)?$/.test(lead)) {
       return { kind: 'quality', sub };
     }
+    if (/(?:^|\/)foundation-gate(?:\.sh)?$/.test(lead)) {
+      return { kind: 'foundation', sub };
+    }
   }
   return null;
 }
@@ -27,6 +30,9 @@ function findScriptInvocation(
 export function gatesForCommand(cmd: string): string[] {
   const inv = findScriptInvocation(cmd);
   if (!inv) return [];
+  if (inv.kind === 'foundation') {
+    return inv.sub === 'self' ? ['g4v'] : [];
+  }
   if (inv.kind === 'workflow') {
     switch (inv.sub) {
       case 'session-start':
@@ -42,6 +48,9 @@ export function gatesForCommand(cmd: string): string[] {
       case 'step4':
         return ['g4e', 'g4r', 'rec4'];
       case 'step5':
+        // ④→⑤ 検証→PR（verification-gate）。レビュー GO ではない。
+        return ['g4v'];
+      case 'review-start':
         return ['wait5'];
       case 'step6':
         return ['g6'];
@@ -62,6 +71,7 @@ export function shortCommand(cmd: string): string {
   const inv = findScriptInvocation(cmd);
   if (inv?.kind === 'workflow') return `workflow-gate.sh ${inv.sub}`;
   if (inv?.kind === 'quality') return `quality-gate ${inv.sub}`;
+  if (inv?.kind === 'foundation') return `foundation-gate ${inv.sub}`;
   // Fallback display for non-script shells.
   if (/workflow-gate\.sh/.test(cmd)) {
     const m = /workflow-gate\.sh\s+(\S+)/.exec(cmd);
@@ -76,6 +86,8 @@ export function shortCommand(cmd: string): string {
 }
 
 /** Shared with shellCommandKey — leading-token script match only. */
-export function scriptSubcommand(cmd: string): { kind: 'workflow' | 'quality'; sub: string } | null {
+export function scriptSubcommand(
+  cmd: string,
+): { kind: 'workflow' | 'quality' | 'foundation'; sub: string } | null {
   return findScriptInvocation(cmd);
 }

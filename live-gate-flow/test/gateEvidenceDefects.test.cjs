@@ -202,6 +202,7 @@ gate_results:
             fm: {
               status: 'complete',
               changed_files: 'internal/app/foo.go, internal/app/bar.go',
+              untracked_files: '[]',
               base_commit_sha: 'abc',
               impl_summary: 'subtitle order',
               adr_needed: 'false',
@@ -270,6 +271,14 @@ describe('defect4: shellCommandKey / gatesForCommand require leading script toke
     );
     assert.equal(shellCommandKey('bin/quality-gate verify'), 'verify');
     assert.deepEqual(gatesForCommand('quality-gate.sh gen'), ['ggen']);
+    assert.equal(
+      shellCommandKey('bin/foundation-gate self'),
+      'foundation-self',
+    );
+    assert.equal(
+      shellCommandKey('.cursor/skills/session-handover/scripts/workflow-gate.sh review-start --report r --pr p'),
+      'review-start',
+    );
   });
 });
 
@@ -379,7 +388,7 @@ advisory_loop_count: 0
 `);
   }
 
-  it('BACKLOG-1502: inconclusive shell + form A gate_results → pass', () => {
+  it('BACKLOG-1502: inconclusive shell + form A gate_results → none', () => {
     const shellRuns = [
       {
         command: './scripts/workflow-gate.sh step4',
@@ -402,19 +411,117 @@ advisory_loop_count: 0
         'g4v',
         emptyCtx({ campaignSlug: slug1502, shellRuns, artifacts }),
       ),
-      'pass',
+      'none',
     );
   });
 
   it('form B exit-code gate_results alone → pass', () => {
+    const fm = formBFm();
+    assert.equal(fm['gate_results.gen.__yaml'], 'int');
     const artifacts = [
       {
         basename: 'BACKLOG-1046-subtitle-print-order--step4.md',
-        fm: formBFm(),
+        fm,
       },
     ];
     assert.equal(
       evaluateGateEvidence('orchestrator', 'g4v', emptyCtx({ artifacts })),
+      'pass',
+    );
+  });
+
+  it('quoted gate_results "0" is not an integer and stays none', () => {
+    const fm = parseFrontMatter(`---
+status: complete
+gate_results:
+  gen: "0"
+  build: "0"
+  lint: "0"
+  test: "0"
+---
+`);
+    assert.equal(fm['gate_results.gen'], '0');
+    assert.equal(fm['gate_results.gen.__yaml'], 'str');
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'g4v',
+        emptyCtx({
+          artifacts: [{ basename: 'BACKLOG-1046-subtitle-print-order--step4.md', fm }],
+        }),
+      ),
+      'none',
+    );
+  });
+
+  it('foundation-gate self exit 0 passes g4v', () => {
+    const shellRuns = [
+      {
+        command: 'bin/foundation-gate self',
+        commandKey: 'foundation-self',
+        gateIds: ['g4v'],
+        exitCode: 0,
+        outputTail: '',
+        status: 'pass',
+      },
+    ];
+    assert.equal(evaluateGateEvidence('orchestrator', 'g4v', emptyCtx({ shellRuns })), 'pass');
+  });
+
+  it('review-start exit 0 passes wait5; step5 does not', () => {
+    const review = [
+      {
+        command: 'workflow-gate.sh review-start --report r.md --pr https://github.com/o/r/pull/1',
+        commandKey: 'review-start',
+        gateIds: ['wait5'],
+        exitCode: 0,
+        outputTail: 'PASS: review_start を記録し readback を検証しました (G-REVIEW-START-READBACK-001)\n',
+        status: 'pass',
+      },
+    ];
+    assert.equal(evaluateGateEvidence('orchestrator', 'wait5', emptyCtx({ shellRuns: review })), 'pass');
+    const step5 = [
+      {
+        command: 'workflow-gate.sh step5',
+        commandKey: 'step5',
+        gateIds: ['g4v'],
+        exitCode: 0,
+        outputTail: '=== verification gate ===\n=== quality-gate verify ===\n',
+        status: 'pass',
+      },
+    ];
+    assert.equal(evaluateGateEvidence('orchestrator', 'wait5', emptyCtx({ shellRuns: step5 })), 'none');
+  });
+
+  it('rec3 requires untracked_files', () => {
+    const base = {
+      status: 'complete',
+      changed_files: 'a.ts',
+      base_commit_sha: 'abc',
+      impl_summary: 'x',
+      adr_needed: 'no',
+    };
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'rec3',
+        emptyCtx({
+          artifacts: [{ basename: 'BACKLOG-1046-subtitle-print-order--step3.md', fm: base }],
+        }),
+      ),
+      'none',
+    );
+    assert.equal(
+      evaluateGateEvidence(
+        'orchestrator',
+        'rec3',
+        emptyCtx({
+          artifacts: [{
+            basename: 'BACKLOG-1046-subtitle-print-order--step3.md',
+            fm: { ...base, untracked_files: '[]' },
+          }],
+        }),
+      ),
       'pass',
     );
   });
@@ -457,7 +564,7 @@ gate_results:
     );
   });
 
-  it('FAIL shell banner + form A PASS envelope → pass (anyOf pass wins)', () => {
+  it('FAIL shell banner + form A envelope → fail', () => {
     const shellRuns = [
       {
         command: './scripts/workflow-gate.sh step4',
@@ -476,7 +583,7 @@ gate_results:
         'g4v',
         emptyCtx({ campaignSlug: slug1502, shellRuns, artifacts }),
       ),
-      'pass',
+      'fail',
     );
   });
 

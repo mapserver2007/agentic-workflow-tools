@@ -99,6 +99,7 @@ describe('buildEvidenceEvents', () => {
             fm: {
               status: 'complete',
               changed_files: 'a.ts',
+              untracked_files: '[]',
               base_commit_sha: 'abc',
               impl_summary: 'x',
               adr_needed: 'no',

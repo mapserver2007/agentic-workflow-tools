@@ -7,7 +7,12 @@ import {
   metaFromGate,
   streamModelFields,
 } from './gateActors';
-import { evaluateGateEvidence, type ShellRunEvidence } from './gateEvidence';
+import {
+  evaluateGateEvidence,
+  isStep1ExitReady,
+  step1ExitNeedsUser,
+  type ShellRunEvidence,
+} from './gateEvidence';
 import { shortCommand } from './gateCommandMap';
 import { loadModelConfig } from './modelConfig';
 import {
@@ -188,17 +193,15 @@ function isExactStep1Envelope(name: string): boolean {
   return /--step1\.md$/i.test(name);
 }
 
-function truthyAck(value: string | undefined): boolean {
-  if (!value) return false;
-  return /^(true|yes|y|1|acked|done|complete)$/i.test(value.trim());
-}
-
-/** Step ① tip gate from normalize / depth / step1 / ack evidence. */
+/** Step ① tip gate from normalize / depth / step1 digest evidence. */
 export function resolveStep1Tip(opts: {
   artifactBasenames: string[];
   campaignSlug: string;
   hasReport: boolean;
-  hasRequirementsAck: boolean;
+  /** Step① envelope satisfies the digest exit contract. */
+  step1ExitReady: boolean;
+  /** gate_result INCOMPLETE or non-empty blocking_open_issues. */
+  step1NeedsUser?: boolean;
 }): { gate: string; wait: boolean; phaseSub: string; markExit1Done: boolean; tipReport: boolean } {
   const prefix = opts.campaignSlug ? `${opts.campaignSlug}--` : '';
   const names = opts.artifactBasenames.filter((n) => (prefix ? n.startsWith(prefix) : true));
@@ -209,20 +212,22 @@ export function resolveStep1Tip(opts: {
   if (!names.length) {
     return { gate: 'ga', wait: false, phaseSub: '実行中', markExit1Done: false, tipReport: false };
   }
-  if (hasStep1 && opts.hasRequirementsAck && !opts.hasReport) {
+  if (hasStep1 && opts.step1ExitReady && !opts.hasReport) {
+    // step1 PASS dispatches Step② in the same turn; no human requirements ack.
     return {
       gate: 'report',
-      wait: true,
-      phaseSub: 'ユーザー待ち',
+      wait: false,
+      phaseSub: '実行中',
       markExit1Done: true,
       tipReport: true,
     };
   }
   if (hasStep1) {
+    const wait = !!opts.step1NeedsUser;
     return {
       gate: 'exit1',
-      wait: true,
-      phaseSub: 'ユーザー待ち',
+      wait,
+      phaseSub: wait ? 'ユーザー待ち' : '実行中',
       markExit1Done: false,
       tipReport: false,
     };
@@ -247,7 +252,6 @@ const STEP1_GATE_ORDER = [
   'deep',
   'gc',
   'exit1',
-  'ticket',
   'adr',
   's1-env',
 ] as const;
@@ -274,10 +278,9 @@ function markStep1GatesBeforeTip(
     if (states.gb !== 'skipped') states.gb = 'done';
     if (states.depth !== 'skipped') states.depth = 'done';
   }
-  if (artifactBasenames.some((n) => n.startsWith(prefix) && isExactStep1Envelope(n))) {
+    if (artifactBasenames.some((n) => n.startsWith(prefix) && isExactStep1Envelope(n))) {
     if (states.gc !== 'skipped') states.gc = 'done';
-    // `s1-env` follows `exit1` in STEP1_GATE_ORDER: an envelope without
-    // `requirements_ack` is a draft, so it stays behind the ack gate.
+    // `s1-env` follows `exit1`: an envelope without a ready digest stays behind the exit gate.
     if (markExit1Done && states['s1-env'] !== 'skipped') states['s1-env'] = 'done';
   }
   if (markExit1Done && states.exit1 !== 'skipped') states.exit1 = 'done';
@@ -382,7 +385,14 @@ export function progressGatesFromEvidence(
 }
 
 /** Shell command keys whose pass/fail should appear in the coarse Live stream. */
-const STREAM_SHELL_KEYS = new Set(['session-start', 'verify', 'step6', 'archive']);
+const STREAM_SHELL_KEYS = new Set([
+  'session-start',
+  'verify',
+  'foundation-self',
+  'review-start',
+  'step6',
+  'archive',
+]);
 
 /**
  * Synthesize stream rows from progress shell runs (session-start / verify / step6 / archive).
@@ -522,13 +532,14 @@ async function detectOrchestrator(
   markPhasesDone(states, metaWf, donePhases);
 
   const activeDefault = ORCH_STEP_ACTIVE[maxStep] || ORCH_STEP_ACTIVE[2];
-  // Explicit FM ack on step1 envelope (not just maxStep>=2 promotion).
-  const hasRequirementsAck = artifactFmList.some((a) => {
-    if (!a.basename.startsWith(`${campaignSlug}--`) || !isExactStep1Envelope(a.basename)) {
-      return false;
-    }
-    return truthyAck(a.fm.requirements_ack) || truthyAck(a.fm.requirementsAck);
-  });
+  const step1Envelope = artifactFmList.find(
+    (a) =>
+      !!campaignSlug &&
+      a.basename.startsWith(`${campaignSlug}--`) &&
+      isExactStep1Envelope(a.basename),
+  );
+  const step1ExitReady = !!step1Envelope && isStep1ExitReady(step1Envelope.fm);
+  const step1NeedsUser = !!step1Envelope && step1ExitNeedsUser(step1Envelope.fm);
 
   const hasStep2Envelope = artifactBasenames.some(
     (n) => n.startsWith(`${campaignSlug}--`) && isExactStep2Envelope(n),
@@ -548,7 +559,8 @@ async function detectOrchestrator(
       artifactBasenames,
       campaignSlug,
       hasReport,
-      hasRequirementsAck,
+      step1ExitReady,
+      step1NeedsUser,
     });
     tipGate = tip.gate;
     tipWait = tip.wait;
@@ -703,7 +715,7 @@ async function detectOrchestrator(
         ? tipGate === 'report'
           ? 'Step ② レポート作成の開始を待っています。'
           : tipGate === 'exit1'
-            ? '調査完了の確認（requirements_ack）を待っています。'
+            ? '調査の不足項目への回答を待っています。'
             : tipGate === 'po2'
               ? '完成レポートのレビューと実装開始承認を待っています。'
               : tipGate === 'po5'

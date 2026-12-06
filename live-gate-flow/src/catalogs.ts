@@ -17,7 +17,6 @@ export const ORCH_CATALOG: PhaseDef[] = [
       { id: 'deep', name: '多角分析', type: '委譲', skill: 'deep-thinking', prompt: 'deep-thinking-ab' },
       { id: 'gc', name: '実現可否の確認', type: 'ルール', skill: 'requirement-analysis', prompt: 'gate-c' },
       { id: 'exit1', name: '調査完了確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'exit-gate-1' },
-      { id: 'ticket', name: 'チケット番号確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'ticket-id' },
       { id: 'adr', name: '設計方針の記録', type: '条件', skill: 'adr-worker', prompt: 'adr-draft' },
       { id: 's1-env', name: '調査結果の保存', type: '自動', skill: 'session-handover', prompt: 'step1-envelope' },
     ],
@@ -32,9 +31,7 @@ export const ORCH_CATALOG: PhaseDef[] = [
   },
   {
     id: 's3', label: '③ 実装', short: 'S3', gates: [
-      { id: 'bound', name: '禁止事項の確認', type: 'ルール', skill: 'workflow-orchestrator', prompt: 'boundaries-check' },
       { id: 'adr3', name: '設計方針の記録', type: '条件', skill: 'adr-worker', prompt: 'adr-draft' },
-      { id: 'mdocs', name: '仕様書更新の起票', type: 'ルール', skill: 'maintenance-docs-workflow', prompt: 'queue-check' },
       { id: 'impl3', name: '実装作業', type: '委譲', skill: 'workflow-orchestrator', prompt: 'step3-implementation' },
       { id: 'rec3', name: '実装結果の保存', type: '成果物', skill: 'session-handover', prompt: 'step3-envelope' },
     ],
@@ -47,7 +44,7 @@ export const ORCH_CATALOG: PhaseDef[] = [
       { id: 'g4v', name: 'ビルド・テスト', type: '自動', skill: 'quality-gate', prompt: 'verify' },
       { id: 'g4r', name: '完了チェック3項目', type: '自動', skill: 'session-handover', prompt: 'step4-report-check' },
       { id: 'rec4', name: 'テスト結果の保存', type: '成果物', skill: 'session-handover', prompt: 'step4-envelope' },
-      { id: 'wait5', name: 'レビュー GO', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'review-go-wait' },
+      { id: 'wait5', name: 'レビュー GO', type: 'STOP', skill: 'workflow-orchestrator', prompt: 'review-start' },
     ],
   },
   {
@@ -169,7 +166,18 @@ export const GOTCHAS_CATALOG: PhaseDef[] = [
 ];
 
 /** Hidden in UI: advisory / internal orchestrator steps (contracts unchanged). */
-const ORCH_SKIP = ['pre-arch', 'pre-warn', 'adr', 'adr3', 'ggen', 'devin', 'url', 'mdoc6', 'move', 'gotcha'];
+const ORCH_SKIP = [
+  'pre-arch',
+  'pre-warn',
+  'adr',
+  'adr3',
+  'ggen',
+  'devin',
+  'url',
+  'mdoc6',
+  'move',
+  'gotcha',
+];
 const MDOCS_SKIP = ['md-pre', 'md-qg', 'md-devin'];
 const GOTCHAS_SKIP = ['gt-pre'];
 

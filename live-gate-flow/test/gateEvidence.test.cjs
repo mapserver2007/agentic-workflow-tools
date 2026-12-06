@@ -8,6 +8,7 @@ const { buildCatalogs } = require('../out/catalogs.js');
 const {
   evaluateGateEvidence,
   explainGateEvidence,
+  isStep1ExitReady,
 } = require('../out/gateEvidence.js');
 const { ORCH_EVIDENCE, evidenceRuleFor } = require('../out/gateEvidenceContract.js');
 const { resolveGateExecution } = require('../out/gateExecution.js');
@@ -154,10 +155,10 @@ describe('artifact / stop / neverAuto', () => {
     assert.equal(resolveGateExecution(execCtx({ po2Approved: true })).po2, 'done');
   });
 
-  it('ticket never auto-DONE', () => {
-    assert.equal(evaluateGateEvidence('orchestrator', 'ticket', emptyCtx()), 'none');
+  it('adr never auto-DONE', () => {
+    assert.equal(evaluateGateEvidence('orchestrator', 'adr', emptyCtx()), 'none');
     const states = baseStates();
-    states.ticket = 'done';
+    states.adr = 'done';
     const execution = resolveGateExecution(
       execCtx({
         gateStates: states,
@@ -165,16 +166,16 @@ describe('artifact / stop / neverAuto', () => {
           {
             ts: '00:00:00',
             step: '',
-            gate: 'ticket',
+            gate: 'adr',
             skill: '',
             prompt: 'x',
             status: 'pass',
-            gateId: 'ticket',
+            gateId: 'adr',
           },
         ],
       }),
     );
-    assert.notEqual(execution.ticket, 'done');
+    assert.notEqual(execution.adr, 'done');
   });
 
   it('ga requires gate_a PASS + complete, not mere file presence', () => {
@@ -249,8 +250,8 @@ describe('explainGateEvidence', () => {
     assert.match(fail.traces[0].reason, /FAIL/);
   });
 
-  it('ticket neverAuto → source manual, none', () => {
-    const explained = explainGateEvidence('orchestrator', 'ticket', emptyCtx());
+  it('adr neverAuto → source manual, none', () => {
+    const explained = explainGateEvidence('orchestrator', 'adr', emptyCtx());
     assert.equal(explained.verdict, 'none');
     assert.equal(explained.traces[0].source, 'manual');
     assert.match(explained.traces[0].reason, /自動判定なし/);
@@ -309,6 +310,7 @@ describe('subagentRun work gates', () => {
         fm: {
           status: 'complete',
           changed_files: 'a.ts',
+          untracked_files: '[]',
           base_commit_sha: 'abc',
           impl_summary: 'x',
           adr_needed: 'no',
@@ -506,9 +508,93 @@ describe('v0.14.0: S5 boundary gates', () => {
     }
   });
 
-  it('command map: step5→wait5, verify→g4v only', () => {
-    assert.deepEqual(gatesForCommand('workflow-gate.sh step5'), ['wait5']);
+  it('command map: review-start→wait5, step5→g4v, verify/foundation-self→g4v', () => {
+    assert.deepEqual(gatesForCommand('workflow-gate.sh step5'), ['g4v']);
+    assert.deepEqual(
+      gatesForCommand('workflow-gate.sh review-start --report docs/agent-tasks/reports/TICKET-1-a.md --pr https://github.com/o/r/pull/1'),
+      ['wait5'],
+    );
     assert.deepEqual(gatesForCommand('bin/quality-gate verify'), ['g4v']);
+    assert.deepEqual(gatesForCommand('bin/foundation-gate self'), ['g4v']);
+  });
+});
+
+describe('v0.15.0: step1 digest exit', () => {
+  const digest = 'a'.repeat(64);
+  const ready = {
+    status: 'complete',
+    gate_result: 'PASS',
+    requirement_gate: 'PASS',
+    spec_consistency_gate: 'PASS',
+    feasibility_gate: 'PASS',
+    acceptance_criteria_status: 'complete',
+    blocking_open_issues: '[]',
+    requirements_digest: digest,
+  };
+
+  it('digest without requirements_ack passes exit1 and s1-env', () => {
+    assert.equal(isStep1ExitReady(ready), true);
+    const artifacts = [{ basename: 'TICKET-demo--step1.md', fm: ready }];
+    assert.equal(evaluateGateEvidence('orchestrator', 'exit1', emptyCtx({ artifacts })), 'pass');
+    assert.equal(evaluateGateEvidence('orchestrator', 's1-env', emptyCtx({ artifacts })), 'pass');
+  });
+
+  it('legacy ack must match the digest; ack alone does not pass', () => {
+    assert.equal(
+      isStep1ExitReady({
+        ...ready,
+        requirements_digest: '',
+        'requirements_ack.status': 'acknowledged',
+      }),
+      false,
+    );
+    assert.equal(
+      isStep1ExitReady({
+        ...ready,
+        'requirements_ack.status': 'acknowledged',
+        'requirements_ack.digest': 'b'.repeat(64),
+      }),
+      false,
+    );
+    assert.equal(
+      isStep1ExitReady({
+        ...ready,
+        'requirements_ack.status': 'acknowledged',
+        'requirements_ack.digest': digest,
+      }),
+      true,
+    );
+  });
+
+  it('drops gates the kit never calls', () => {
+    const ids = orch.catalog.flatMap((p) => p.gates.map((g) => g.id));
+    for (const id of ['ticket', 'bound', 'mdocs']) {
+      assert.equal(ids.includes(id), false, id);
+      assert.equal(evidenceRuleFor('orchestrator', id), undefined, id);
+    }
+    const s1 = orch.catalog.find((p) => p.id === 's1');
+    const s3 = orch.catalog.find((p) => p.id === 's3');
+    assert.deepEqual(
+      s1.gates.filter((g) => !orch.skip.includes(g.id)).map((g) => g.id),
+      ['ga', 'gb', 'depth', 'investigate', 'deep', 'gc', 'exit1', 's1-env'],
+    );
+    assert.deepEqual(
+      s3.gates.filter((g) => !orch.skip.includes(g.id)).map((g) => g.id),
+      ['impl3', 'rec3'],
+    );
+  });
+
+  it('a later step supplies the digest when the other exit fields are present', () => {
+    const fm = { ...ready, requirements_digest: '' };
+    const artifacts = [{ basename: 'TICKET-demo--step1.md', fm }];
+    assert.equal(
+      evaluateGateEvidence('orchestrator', 'exit1', emptyCtx({ artifacts })),
+      'none',
+    );
+    assert.equal(
+      evaluateGateEvidence('orchestrator', 'exit1', emptyCtx({ artifacts, step1Acked: true })),
+      'pass',
+    );
   });
 });
 
