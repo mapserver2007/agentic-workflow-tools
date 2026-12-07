@@ -102,6 +102,24 @@ function isSubagentRunContract(workflowId: WorkflowId, gateId: string): boolean 
 }
 
 /**
+ * Workflow order for DONE: the gate on the right may only be DONE after the
+ * gate on the left is DONE. `g2` (レポート工程の確認) is a tracker/shell check
+ * that can already be satisfied during Step①, so it must wait for `g2r`
+ * (レポート完成確認).
+ */
+const DONE_AFTER: Record<string, string> = { g2: 'g2r' };
+
+function predecessorDone(
+  workflowId: WorkflowId,
+  gateId: string,
+  evidenceCtx: EvidenceContext,
+): boolean {
+  const prev = DONE_AFTER[gateId];
+  if (!prev) return true;
+  return verdictToExecution(evaluateGateEvidence(workflowId, prev, evidenceCtx)) === 'done';
+}
+
+/**
  * Resolve per-gate execution badges (DONE / SKIP / INFER / …).
  * DONE comes only from evidence contracts (workflow PASS-equivalent),
  * including explicit `subagentRun` work-gate contracts.
@@ -133,7 +151,11 @@ export function resolveGateExecution(ctx: GateExecutionContext): Record<string, 
     const subagentWork = isSubagentRunContract(ctx.workflowId, gateId);
 
     const verdict = evaluateGateEvidence(ctx.workflowId, gateId, evidenceCtx);
-    const fromContract = verdictToExecution(verdict);
+    let fromContract = verdictToExecution(verdict);
+    // Contract PASS alone is not enough when an earlier gate in the workflow order is still open.
+    if (fromContract === 'done' && !predecessorDone(ctx.workflowId, gateId, evidenceCtx)) {
+      fromContract = null;
+    }
     if (fromContract === 'done') {
       out[gateId] = 'done';
       continue;

@@ -700,3 +700,54 @@ describe('v0.14.7: S6 two-box UI', () => {
     assert.equal(promoteEnvelopeMaxStep(2, 3), 3);
   });
 });
+
+describe('Step② DONE order (g2 waits for g2r)', () => {
+  const TRACKER_SECTIONS = [
+    '## 目的と完了条件',
+    '## スコープ',
+    '## タスク分解',
+    '## 検証ゲート',
+    '## 完了チェック',
+    '## レビュー完了承認',
+    '## 例外承認記録',
+  ].join('\n');
+
+  const step2PassRun = {
+    command: 'workflow-gate.sh step2',
+    commandKey: 'step2',
+    gateIds: ['g2'],
+    exitCode: 0,
+    outputTail:
+      '[PASS] 計画セクション (G-PLAN-SECTION-001)\n=== plan gate: PASS ===\n',
+    status: 'pass',
+  };
+  const step2ReportPassRun = {
+    command: 'workflow-gate.sh step2-report',
+    commandKey: 'step2-report',
+    gateIds: ['g2r'],
+    exitCode: 0,
+    outputTail: '=== report gate: PASS ===\n',
+    status: 'pass',
+  };
+
+  it('tracker sections alone (Step① tracker) do not make g2 DONE', () => {
+    const ctx = execCtx({ trackerText: TRACKER_SECTIONS });
+    assert.equal(evaluateGateEvidence('orchestrator', 'g2', ctx), 'pass');
+    assert.notEqual(resolveGateExecution(ctx).g2, 'done');
+  });
+
+  it('plan PASS banner without g2r does not make g2 DONE', () => {
+    const ctx = execCtx({ shellRuns: [step2PassRun] });
+    assert.notEqual(resolveGateExecution(ctx).g2, 'done');
+  });
+
+  it('g2 becomes DONE once g2r is DONE', () => {
+    const ctx = execCtx({
+      trackerText: TRACKER_SECTIONS,
+      shellRuns: [step2ReportPassRun, step2PassRun],
+    });
+    const execution = resolveGateExecution(ctx);
+    assert.equal(execution.g2r, 'done');
+    assert.equal(execution.g2, 'done');
+  });
+});
