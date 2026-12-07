@@ -2,6 +2,8 @@
 
 Cursor / VS Code extension that visualizes **live gate progress** for `workflow-orchestrator` sessions.
 
+**v0.15.3 — Step② の DONE 順序**: `g2`（レポート工程の確認）は、tracker の見出しや PASS バナーだけでは DONE にしない。`g2r`（レポート完成確認）が DONE になってから DONE にする。調査中（Step①）に `g2` が先に点灯する問題を解消。
+
 **v0.15.2 — 呼ばれない箱を削除**: `ticket` / `bound` / `mdocs` をカタログ、Step① の内部順序、証跡契約から削除。kit に対応するゲート呼び出しが無い。maintenance-docs ワークフロー本体は別カタログとして残す。
 
 **v0.15.1 — 点灯しない箱を非表示**: `ticket` / `bound` / `mdocs` を `ORCH_SKIP` に追加。kit 上これらは独立ゲートではなく、証跡が無いので常に SKIP だった。① は `s1-env` まで、③ は `impl3` → `rec3` のみ表示。証跡契約は残す。

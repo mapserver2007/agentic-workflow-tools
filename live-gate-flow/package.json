@@ -2,7 +2,7 @@
   "name": "live-gate-flow",
   "displayName": "AI Workflow Live Gate Flow",
   "description": "Visualize live gate progress from per-session flow logs (orchestrator write path via file watcher).",
-  "version": "0.15.2",
+  "version": "0.15.3",
   "publisher": "ryuichi-tanaka",
   "author": "ryuichi.tanaka",
   "license": "Apache-2.0",
